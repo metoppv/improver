@@ -209,7 +209,7 @@ Keyword arguments vs positional arguments
 
 * Configuration of an application (e.g. thresholds, methods, options) is
   provided as keyword arguments to the class ``__init__``.
-* The data to be operated on is provided as positional arguments to the
+* The data to be operated on are provided as positional arguments to the
   ``process`` method.
 
 Input order agnostic applications
@@ -275,7 +275,7 @@ incomplete or ambiguous inputs.
 User interfaces and ``improver.api``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-* ``improver/cli`` contains the old, legacy, clize based user interface for
+* ``improver/cli`` contains the legacy, clize-based user interface for
   IMPROVER.
 * ``improver.api`` provides access to all science applications directly via
   a single flat namespace. It protects users from changes to the IMPROVER
