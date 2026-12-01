@@ -28,6 +28,7 @@ from improver.calibration.quantile_regression_random_forest import (
     TrainQuantileRegressionRandomForests,
     quantile_forest_package_available,
 )
+from improver.constants import SECONDS_IN_HOUR
 
 try:
     from quantile_forest import RandomForestQuantileRegressor
@@ -158,7 +159,7 @@ class LoadForTrainQRF(PostProcessingPlugin):
 
         # Deduplicate and sort, then convert to seconds
         forecast_periods = sorted(set(all_periods))
-        return [fp * 3600 for fp in forecast_periods]
+        return [fp * SECONDS_IN_HOUR for fp in forecast_periods]
 
     def _strip_unique_site_id_whitespace(self, df: pd.DataFrame) -> pd.DataFrame:
         """Strip whitespace from string-valued unique site ID columns. This is
@@ -207,7 +208,7 @@ class LoadForTrainQRF(PostProcessingPlugin):
         import pyarrow as pa
         import pyarrow.parquet as pq
 
-        # build filters for parquet loading - blend_times, and forecast_periods_ns
+        # build filters for parquet loading - blend_times and forecast_periods
         # TODO - move to functions
         blend_times = []
         for forecast_period in forecast_periods:
@@ -218,8 +219,6 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 )
             )
         blend_times = list(set(blend_times))
-        forecast_periods_ns = sorted({int(fp * 1e9) for fp in forecast_periods})
-
         # build schema for parquet loading
         # TODO - move the schema generation to a function
         parquet_files = sorted(Path(forecast_table_path).glob("**/*.parquet"))
@@ -256,7 +255,7 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 [
                     ("diagnostic", "==", parquet_diagnostic_name),
                     ("blend_time", "in", blend_times),
-                    ("forecast_period", "in", forecast_periods_ns),
+                    ("forecast_period", "in", sorted(set(forecast_periods))),
                     ("experiment", "==", experiment),
                 ]
             ]
@@ -306,23 +305,11 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 merge_on,
             )
         # TODO - get rid of this
-        seconds_to_ns = 1e9
         forecast_df = forecast_df[
             forecast_df["forecast_period"].isin(
                 pd.to_timedelta(np.array(forecast_periods), unit="s")
             )
         ].reset_index(drop=True)
-
-        # Convert df columns from ns to pandas timestamp object.
-        # TODO - move to pyarrow
-        for column in ["time", "forecast_reference_time", "blend_time"]:
-            forecast_df[column] = pd.to_datetime(
-                forecast_df[column], unit="ns", utc=True
-            )
-            forecast_df[column] = forecast_df[column].astype("datetime64[ns, UTC]")
-        for column in ["forecast_period", "period"]:
-            forecast_df[column] = pd.to_timedelta(forecast_df[column], unit="ns")
-            forecast_df[column] = forecast_df[column].astype("timedelta64[ns]")
 
         # Load truths from parquet file filtering by diagnostic.
         filters = [[("diagnostic", "==", self.parquet_diagnostic_names[0])]]
