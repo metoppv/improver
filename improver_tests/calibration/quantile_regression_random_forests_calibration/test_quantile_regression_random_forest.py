@@ -18,6 +18,7 @@ from pandas.testing import assert_frame_equal
 
 from improver.calibration.quantile_regression_random_forest import (
     ApplyQuantileRegressionRandomForests,
+    Percentile,
     TrainQuantileRegressionRandomForests,
     _check_valid_transformation,
     apply_transformation,
@@ -37,6 +38,17 @@ LONGITUDE = [0.1, 10.9]
 WMO_ID = ["00001", "00002"]
 
 iris.FUTURE.pandas_ndim = True
+
+
+@pytest.mark.parametrize("value", [-1, 101, np.nan, -np.inf, np.inf])
+def test_percentile_invalid(value):
+    with pytest.raises(ValueError, match="Percentile must be between 0 and 100"):
+        Percentile(value)
+
+
+@pytest.mark.parametrize("value", [0, 50.5, 100])
+def test_percentile_valid(value):
+    Percentile(value)
 
 
 def _create_forecasts(

@@ -4,6 +4,12 @@
 # See LICENSE in the root of the repository for full licensing details.
 """Plugins to perform quantile regression using random forests."""
 
+import json
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
 from typing import Optional, Union
 
 import numpy as np
@@ -19,6 +25,185 @@ except ModuleNotFoundError:
     # Define empty class to avoid type hint errors.
     class RandomForestQuantileRegressor:
         pass
+
+
+class SimpleAggregation(StrEnum):
+    """Aggregations over the ensemble. The value is the pandas groupby method."""
+
+    MEAN = "mean"
+    STD = "std"
+    MIN = "min"
+    MAX = "max"
+
+    def apply(self, grouped, **_) -> pd.Series:
+        result = grouped.transform(self.value)
+        # The std of identical values is NaN, which is treated as zero.
+        return result.fillna(0) if self is SimpleAggregation.STD else result
+
+
+@dataclass(frozen=True)
+class Percentile:
+    """The given percentile (0 to 100) over the ensemble."""
+
+    percentile: float
+
+    def __post_init__(self):
+        if not 0 <= self.percentile <= 100:
+            raise ValueError("Percentile must be between 0 and 100.")
+
+    def __str__(self) -> str:
+        return f"percentile_{self.percentile:g}"
+
+    def apply(self, grouped, **_) -> pd.Series:
+        dtype = grouped.obj.dtype
+        return grouped.transform(lambda x: x.quantile(self.percentile / 100)).astype(
+            dtype
+        )
+
+
+@dataclass(frozen=True)
+class MembersBelow:
+    """Count of members below the threshold."""
+
+    threshold: float
+
+    def __str__(self) -> str:
+        return f"members_below_{self.threshold:g}"
+
+    def _count(self, x: pd.Series, threshold: float) -> int:
+        return (x < threshold).sum()
+
+    def apply(self, grouped, threshold_transform: Callable = float) -> pd.Series:
+        """threshold_transform converts the threshold into the data's space."""
+        threshold = threshold_transform(self.threshold)
+        dtype = grouped.obj.dtype
+        return grouped.transform(lambda x: self._count(x, threshold)).astype(dtype)
+
+
+@dataclass(frozen=True)
+class MembersAbove(MembersBelow):
+    """Count of members above the threshold."""
+
+    def __str__(self) -> str:
+        return f"members_above_{self.threshold:g}"
+
+    def _count(self, x: pd.Series, threshold: float) -> int:
+        return (x > threshold).sum()
+
+
+Aggregation = SimpleAggregation | Percentile | MembersBelow | MembersAbove
+
+
+def parse_aggregation(name: str) -> Aggregation:
+    """Convert a feature name such as "mean" or "members_below_10000"."""
+    if name in list(SimpleAggregation):
+        return SimpleAggregation(name)
+    match = re.fullmatch(r"(percentile|members_below|members_above)_(.+)", name)
+    if match:
+        kind, value = match.groups()
+        cls = {
+            "percentile": Percentile,
+            "members_below": MembersBelow,
+            "members_above": MembersAbove,
+        }[kind]
+        try:
+            return cls(float(value))
+        except ValueError:
+            pass
+    raise ValueError(f"Unsupported aggregation '{name}'.")
+
+
+class TimeFeature(StrEnum):
+    """Features computed from the validity time."""
+
+    DAY_OF_YEAR = "day_of_year"
+    DAY_OF_YEAR_SIN = "day_of_year_sin"
+    DAY_OF_YEAR_COS = "day_of_year_cos"
+    HOUR_OF_DAY = "hour_of_day"
+    HOUR_OF_DAY_SIN = "hour_of_day_sin"
+    HOUR_OF_DAY_COS = "hour_of_day_cos"
+
+
+class LocationFeature(StrEnum):
+    """Features describing the site location."""
+
+    ALTITUDE = "altitude"
+    LATITUDE = "latitude"
+    LONGITUDE = "longitude"
+
+
+@dataclass(frozen=True)
+class DiagnosticFeatures:
+    """A forecast diagnostic and the aggregations computed from it, in
+    configuration order (which sets the model's feature column order)."""
+
+    name: str
+    aggregations: tuple[Aggregation, ...]
+
+    @property
+    def column_names(self) -> list[str]:
+        return [f"{self.name}_{a}" for a in self.aggregations]
+
+
+@dataclass(frozen=True)
+class QRFFeatures:
+    """The features used by a quantile regression random forest.
+
+    Attributes:
+        static_features: Variables used directly as columns, e.g. ancillaries.
+        diagnostics: Diagnostics, each with its aggregations.
+        time_features: Features computed from the validity time.
+        location_features: Any of altitude, latitude and longitude.
+    """
+
+    static_features: tuple[str, ...] = ()
+    diagnostics: tuple[DiagnosticFeatures, ...] = ()
+    time_features: tuple[TimeFeature, ...] = ()
+    location_features: tuple[LocationFeature, ...] = ()
+
+    @classmethod
+    def from_dict(cls, config: dict[str, list[str]]) -> "QRFFeatures":
+        """Build from {variable: [feature, ...]}. Time and location features may
+        be listed under any variable. Duplicates are dropped, keeping order."""
+        static, diagnostics, time, location = [], [], [], []
+        for variable, features in config.items():
+            aggregations = []
+            for feature in features:
+                if feature == "static":
+                    static.append(variable)
+                elif feature in list(TimeFeature):
+                    time.append(TimeFeature(feature))
+                elif feature in list(LocationFeature):
+                    location.append(LocationFeature(feature))
+                else:
+                    aggregations.append(parse_aggregation(feature))
+            if aggregations:
+                aggregations = tuple(dict.fromkeys(aggregations))
+                diagnostics.append(DiagnosticFeatures(variable, aggregations))
+        return cls(
+            tuple(dict.fromkeys(static)),
+            tuple(diagnostics),
+            tuple(dict.fromkeys(time)),
+            tuple(dict.fromkeys(location)),
+        )
+
+    @classmethod
+    def from_json(cls, path: str | Path) -> "QRFFeatures":
+        with open(path) as file:
+            return cls.from_dict(json.load(file))
+
+    @property
+    def feature_column_names(self) -> list[str]:
+        """Feature columns ordered diagnostics, location, time, static. This can
+        differ from the original dictionary order, which sets the model's column
+        order."""
+        names = [n for d in self.diagnostics for n in d.column_names]
+        return [
+            *names,
+            *map(str, self.location_features),
+            *map(str, self.time_features),
+            *self.static_features,
+        ]
 
 
 def quantile_forest_package_available():
@@ -72,6 +257,7 @@ def prep_feature(
     Raises:
         ValueError: If all computed values for the feature are NaN.
     """
+    # TODO - diagnostic aggregations
     if (
         feature_name in ["mean", "std", "min", "max"]
         or feature_name.startswith("percentile_")
@@ -143,6 +329,7 @@ def prep_feature(
             )
             raise ValueError(msg)
 
+    # TODO - time aggregations
     elif feature_name in ["day_of_year", "day_of_year_sin", "day_of_year_cos"]:
         # For a large DataFrame, the strftime("%j") computation can take a noticeable
         # amount of time, so this computation is done once for each unique time.
@@ -161,6 +348,7 @@ def prep_feature(
             df[feature_name] = np.cos(
                 2 * np.pi * day_of_year.values / (DAYS_IN_YEAR + 1)
             ).astype(np.float32)
+    # TODO - time aggregations
     elif feature_name in ["hour_of_day", "hour_of_day_sin", "hour_of_day_cos"]:
         # For hour_of_day, unlike day_of_year, the hour attribute doesn't require
         # computation, therefore there is no benefit to creating the separate DataFrame
@@ -284,6 +472,7 @@ def prep_features_from_config(
         unique_site_id_keys = [unique_site_id_keys]
 
     feature_column_names = []
+    # TODO - if we don't already have the features we prepare them
     for variable_name in feature_config.keys():
         if variable_name not in df.columns:
             msg = f"Feature '{variable_name}' is not present in the forecast DataFrame."
@@ -304,6 +493,7 @@ def prep_features_from_config(
                 or feature_name.startswith("members_above")
             ):
                 feature_column_names.append(f"{variable_name}_{feature_name}")
+            # TOD - don't mess with the variable names if they are there already
             elif feature_name in ["static"]:
                 feature_column_names.append(variable_name)
             elif feature_name in df.columns:
