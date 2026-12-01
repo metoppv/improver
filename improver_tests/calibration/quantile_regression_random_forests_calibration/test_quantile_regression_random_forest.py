@@ -50,10 +50,11 @@ iris.FUTURE.pandas_ndim = True
 
 
 @pytest.mark.parametrize(
-    "plugin_class, kwargs",
+    "plugin_class, argument_name, kwargs",
     [
         (
             LoadForTrainQRF,
+            "feature_config",
             {
                 "parquet_diagnostic_names": ["temperature"],
                 "cf_names": ["air_temperature"],
@@ -63,27 +64,32 @@ iris.FUTURE.pandas_ndim = True
                 "experiments": ["test"],
             },
         ),
-        (PrepareAndTrainQRF, {"target_cf_name": "air_temperature"}),
+        (PrepareAndTrainQRF, "feature_config", {"target_cf_name": "air_temperature"}),
         (
             TrainQuantileRegressionRandomForests,
+            "features",
             {"target_name": "air_temperature", "n_estimators": 1},
         ),
-        (PrepareAndApplyQRF, {"target_cf_name": "air_temperature"}),
+        (PrepareAndApplyQRF, "feature_config", {"target_cf_name": "air_temperature"}),
         (
             ApplyQuantileRegressionRandomForests,
+            "features",
             {"target_name": "air_temperature", "quantiles": [0.5]},
         ),
     ],
 )
-def test_plugin_constructs_features(plugin_class, kwargs):
+def test_plugin_stores_features(plugin_class, argument_name, kwargs):
+    """Test that the CLI facing plugins parse the configuration dictionary, and
+    that the plugins they call are given QRFFeatures."""
     config = {
         "air_temperature": ["mean", "percentile_90", "latitude", "hour_of_day"],
         "distance_to_water": ["static"],
     }
-    plugin = plugin_class(feature_config=config, **kwargs)
-    assert plugin.feature_config is config
-    assert isinstance(plugin.features, QRFFeatures)
-    assert plugin.features == QRFFeatures.from_dict(config)
+    features = QRFFeatures.from_dict(config)
+    value = config if argument_name == "feature_config" else features
+    plugin = plugin_class(**{argument_name: value}, **kwargs)
+    assert plugin.features == features
+    assert not hasattr(plugin, "feature_config")
 
 
 def test_diagnostic_names_excludes_static_and_time_location_only_variables():
@@ -292,7 +298,7 @@ def _run_train_qrf(
 
     plugin = TrainQuantileRegressionRandomForests(
         target_name="wind_speed_at_10m",
-        feature_config=feature_config,
+        features=QRFFeatures.from_dict(feature_config),
         n_estimators=n_estimators,
         max_depth=max_depth,
         random_state=random_state,
@@ -1028,7 +1034,7 @@ def test_apply_qrf(
 
     plugin = ApplyQuantileRegressionRandomForests(
         "wind_speed_at_10m",
-        feature_config,
+        QRFFeatures.from_dict(feature_config),
         quantiles,
         transformation,
         pre_transform_addition,
@@ -1096,7 +1102,7 @@ def test_apply_qrf_alternative_configs(
 
     plugin = ApplyQuantileRegressionRandomForests(
         "wind_speed_at_10m",
-        feature_config,
+        QRFFeatures.from_dict(feature_config),
         quantiles,
         transformation,
         pre_transform_addition,

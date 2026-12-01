@@ -149,8 +149,7 @@ class DiagnosticFeatures:
 class QRFFeatures:
     """The features used by a quantile regression random forest.
 
-    QRF plugins expose this parsed configuration as ``features`` alongside the
-    original ``feature_config`` dictionary used by existing processing.
+    Build from a feature configuration dictionary using ``from_dict``.
 
     Attributes:
         static_features: Variables used directly as columns, e.g. ancillaries.
@@ -497,7 +496,7 @@ class TrainQuantileRegressionRandomForests(BasePlugin):
     def __init__(
         self,
         target_name: str,
-        feature_config: dict[str, list[str]],
+        features: QRFFeatures,
         n_estimators: int,
         max_depth: Optional[int] = None,
         max_samples: Optional[float] = None,
@@ -512,22 +511,9 @@ class TrainQuantileRegressionRandomForests(BasePlugin):
         Args:
             target_name (str):
                 Name of the target variable to be calibrated e.g. 'air_temperature'.
-            feature_config (dict):
-                Feature configuration defining the features to be used for quantile
-                regression. The configuration is a dictionary of strings, where the
-                keys are the names of the columns within the dataframe. Some
-                features may be used as initially provided within the dataframe,
-                whilst others may be computed from the data e.g. mean, std.
-                If the key is the feature itself e.g. distance to water, then the value
-                should state "static". In this case, the name of feature e.g.
-                'distance_to_water' is expected to be a column name in the input
-                dataframe. The config will have the structure:
-                "DYNAMIC_VARIABLE_CF_NAME": ["FEATURE1", "FEATURE2"] e.g.
-                {
-                "air_temperature": ["mean", "std", "altitude"],
-                "visibility_at_screen_level": ["mean", "std"]
-                "distance_to_water": ["static"],
-                }
+            features (QRFFeatures):
+                The features to be used for quantile regression, parsed from the
+                feature configuration using QRFFeatures.from_dict.
             n_estimators (int):
                 Number of trees in the forest.
             max_depth (int):
@@ -550,8 +536,7 @@ class TrainQuantileRegressionRandomForests(BasePlugin):
         """
 
         self.target_name = target_name
-        self.feature_config = feature_config
-        self.features = QRFFeatures.from_dict(feature_config)
+        self.features = features
         self.n_estimators = n_estimators
         self.max_depth = max_depth
         self.max_samples = max_samples
@@ -667,7 +652,7 @@ class ApplyQuantileRegressionRandomForests(PostProcessingPlugin):
     def __init__(
         self,
         target_name: str,
-        feature_config: dict[str, list[str]],
+        features: QRFFeatures,
         quantiles: list[np.float32],
         transformation: str = None,
         pre_transform_addition: np.float32 = 0,
@@ -678,22 +663,9 @@ class ApplyQuantileRegressionRandomForests(PostProcessingPlugin):
         Args:
             target_name (str):
                 Name of the target variable to be calibrated.
-            feature_config (dict):
-                Feature configuration defining the features to be used for quantile
-                regression. The configuration is a dictionary of strings, where the
-                keys are the names of the columns within the dataframe. Some
-                features may be used as initially provided within the dataframe,
-                whilst others may be computed from the data e.g. mean, std.
-                If the key is the feature itself e.g. distance to water, then the value
-                should state "static". In this case, the name of feature e.g.
-                'distance_to_water' is expected to be a column name in the input
-                dataframe. The config will have the structure:
-                "DYNAMIC_VARIABLE_CF_NAME": ["FEATURE1", "FEATURE2"] e.g.
-                {
-                "air_temperature": ["mean", "std", "altitude"],
-                "visibility_at_screen_level": ["mean", "std"]
-                "distance_to_water": ["static"],
-                }
+            features (QRFFeatures):
+                The features to be used for quantile regression, parsed from the
+                feature configuration using QRFFeatures.from_dict.
             quantiles (float):
                 Quantiles used for prediction (values ranging from 0 to 1).
             transformation (str):
@@ -704,8 +676,7 @@ class ApplyQuantileRegressionRandomForests(PostProcessingPlugin):
                 each site, e.g. "wmo_id" or ["latitude", "longitude"].
         """
         self.target_name = target_name
-        self.feature_config = feature_config
-        self.features = QRFFeatures.from_dict(feature_config)
+        self.features = features
         self.quantiles = quantiles
         self.transformation = transformation
         _check_valid_transformation(self.transformation)
@@ -746,12 +717,12 @@ class ApplyQuantileRegressionRandomForests(PostProcessingPlugin):
             Calibrated forecast as a numpy array.
 
         """
-        for variable_name in self.feature_config.keys():
+        for diagnostic in self.features.diagnostics:
             # Transform the feature cube data if a transformation is specified.
             if (
                 self.transformation
-                and set(["mean", "std"]).intersection(
-                    self.feature_config[variable_name]
+                and {SimpleAggregation.MEAN, SimpleAggregation.STD}.intersection(
+                    diagnostic.aggregations
                 )
                 and self.target_name in forecast_df.columns
             ):

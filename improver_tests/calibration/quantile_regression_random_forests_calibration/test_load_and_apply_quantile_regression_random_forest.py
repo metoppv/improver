@@ -572,7 +572,6 @@ def test_missing_static_feature(set_up_for_unexpected):
         "wind_speed_at_10m": ["mean", "std"],
         "distance_to_water": ["static"],
     }
-    plugin.feature_config = feature_config
     plugin.features = QRFFeatures.from_dict(feature_config)
     with pytest.raises(ValueError, match="The number of cubes loaded."):
         plugin(CubeList([forecast_cube]), qrf_descriptors=qrf_descriptors)
@@ -596,7 +595,6 @@ def test_unused_static_feature(set_up_for_unexpected):
     feature_config = {
         "wind_speed_at_10m": ["mean", "std", "latitude", "longitude"],
     }
-    plugin.feature_config = feature_config
     plugin.features = QRFFeatures.from_dict(feature_config)
     result = plugin(CubeList([forecast_cube, ancil_cube]), qrf_descriptors=qrf_descriptors)
     assert isinstance(result, Cube)
@@ -622,7 +620,6 @@ def test_missing_dynamic_feature(set_up_for_unexpected):
         "wind_speed_at_10m": ["mean", "std"],
         "air_temperature": ["mean", "std"],
     }
-    plugin.feature_config = feature_config
     plugin.features = QRFFeatures.from_dict(feature_config)
     with pytest.raises(ValueError, match="The number of cubes loaded."):
         plugin(CubeList([forecast_cube]), qrf_descriptors=qrf_descriptors)
@@ -646,7 +643,6 @@ def test_nonmatching_representation(set_up_for_unexpected):
         "wind_speed_at_10m": ["mean", "std", "latitude", "longitude"],
         "air_temperature": ["mean", "std"],
     }
-    plugin.feature_config = feature_config
     plugin.features = QRFFeatures.from_dict(feature_config)
     dynamic_cube = _create_forecasts(
         "20170103T0000Z",

@@ -91,7 +91,6 @@ class PrepareAndApplyQRF(PostProcessingPlugin):
                 forecast. If not provided, no maximum difference check will be applied.
                 If provided, must be a non-negative float. Defaults to None.
         """
-        self.feature_config = feature_config
         self.features = QRFFeatures.from_dict(feature_config)
         self.target_cf_name = target_cf_name
         self.unique_site_id_keys = unique_site_id_keys
@@ -348,7 +347,7 @@ class PrepareAndApplyQRF(PostProcessingPlugin):
 
         calibrated_forecast = ApplyQuantileRegressionRandomForests(
             target_name=self.target_cf_name,
-            feature_config=self.feature_config,
+            features=self.features,
             quantiles=quantile_list,
             transformation=transformation,
             pre_transform_addition=pre_transform_addition,

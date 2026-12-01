@@ -88,7 +88,6 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 each site, e.g. "wmo_id" or "latitude,longitude".
         """
         self.quantile_forest_installed = quantile_forest_package_available()
-        self.feature_config = feature_config
         self.features = QRFFeatures.from_dict(feature_config)
         self.parquet_diagnostic_names = parquet_diagnostic_names
         self.cf_names = cf_names
@@ -471,7 +470,6 @@ class PrepareAndTrainQRF(PostProcessingPlugin):
                 each site, e.g. "wmo_id" or ["latitude", "longitude"].
             kwargs: Additional keyword arguments for the quantile regression model.
         """
-        self.feature_config = feature_config
         self.features = QRFFeatures.from_dict(feature_config)
         self.target_cf_name = target_cf_name
         self.n_estimators = n_estimators
@@ -633,7 +631,7 @@ class PrepareAndTrainQRF(PostProcessingPlugin):
 
         result = TrainQuantileRegressionRandomForests(
             target_name=self.target_cf_name,
-            feature_config=self.feature_config,
+            features=self.features,
             n_estimators=self.n_estimators,
             max_depth=self.max_depth,
             max_samples=self.max_samples,

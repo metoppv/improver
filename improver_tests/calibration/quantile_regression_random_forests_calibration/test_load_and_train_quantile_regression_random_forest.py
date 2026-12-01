@@ -442,8 +442,6 @@ def test_add_static_features_uses_parsed_features(tmp_path, cube_source):
         },
         target_cf_name="air_temperature",
     )
-    # Ensure this operation uses the parsed object rather than the legacy dictionary.
-    plugin.feature_config = {}
     forecast_df = pd.DataFrame(
         {"wmo_id": SITE_ID, "wind_from_direction": np.full(len(SITE_ID), 90.0)}
     )
@@ -1082,7 +1080,6 @@ def test_unexpected_loading(
             "wind_speed": ["mean", "std"],
             "distance_to_water": ["static"],
         }
-        plugin.feature_config = feature_config
         plugin.features = QRFFeatures.from_dict(feature_config)
         with pytest.raises(ValueError, match="The features requested in the"):
             plugin.process(file_paths=file_paths)
@@ -1091,7 +1088,6 @@ def test_unexpected_loading(
             "wind_speed": ["mean", "std"],
             "air_temperature": ["mean", "std"],
         }
-        plugin.feature_config = feature_config
         plugin.features = QRFFeatures.from_dict(feature_config)
         with pytest.raises(ValueError, match="The features requested in the"):
             plugin.process(file_paths=file_paths)
@@ -1100,7 +1096,6 @@ def test_unexpected_loading(
             "wind_speed": ["mean", "std"],
             "air_temperature": ["mean", "std", "altitude"],
         }
-        plugin.feature_config = feature_config
         plugin.features = QRFFeatures.from_dict(feature_config)
         with pytest.raises(ValueError, match="The requested parquet diagnostic"):
             plugin(file_paths)
