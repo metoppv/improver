@@ -157,29 +157,38 @@ class QRFFeatures:
         diagnostics: Diagnostics, each with its aggregations.
         time_features: Features computed from the validity time.
         location_features: Any of altitude, latitude and longitude.
+        column_order: Feature column names in the order they were configured,
+            which sets the model's column order. If not provided, the order is
+            diagnostics, location, time, static.
     """
 
     static_features: tuple[str, ...] = ()
     diagnostics: tuple[DiagnosticFeatures, ...] = ()
     time_features: tuple[TimeFeature, ...] = ()
     location_features: tuple[LocationFeature, ...] = ()
+    column_order: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, config: dict[str, list[str]]) -> "QRFFeatures":
         """Build from {variable: [feature, ...]}. Time and location features may
         be listed under any variable. Duplicates are dropped, keeping order."""
-        static, diagnostics, time, location = [], [], [], []
+        static, diagnostics, time, location, order = [], [], [], [], []
         for variable, features in config.items():
             aggregations = []
             for feature in features:
                 if feature == "static":
                     static.append(variable)
+                    order.append(variable)
                 elif feature in list(TimeFeature):
                     time.append(TimeFeature(feature))
+                    order.append(feature)
                 elif feature in list(LocationFeature):
                     location.append(LocationFeature(feature))
+                    order.append(feature)
                 else:
-                    aggregations.append(parse_aggregation(feature))
+                    aggregation = parse_aggregation(feature)
+                    aggregations.append(aggregation)
+                    order.append(f"{variable}_{aggregation}")
             if aggregations:
                 aggregations = tuple(dict.fromkeys(aggregations))
                 diagnostics.append(DiagnosticFeatures(variable, aggregations))
@@ -188,6 +197,7 @@ class QRFFeatures:
             tuple(diagnostics),
             tuple(dict.fromkeys(time)),
             tuple(dict.fromkeys(location)),
+            tuple(dict.fromkeys(order)),
         )
 
     @classmethod
@@ -202,9 +212,9 @@ class QRFFeatures:
 
     @property
     def feature_column_names(self) -> list[str]:
-        """Feature columns ordered diagnostics, location, time, static. This can
-        differ from the original dictionary order, which sets the model's column
-        order."""
+        """Feature columns, in the configured order when built by from_dict."""
+        if self.column_order:
+            return list(self.column_order)
         names = [n for d in self.diagnostics for n in d.column_names]
         return [
             *names,
@@ -223,37 +233,26 @@ def quantile_forest_package_available():
     return True
 
 
-def prep_feature(
+def add_aggregation(
     df: pd.DataFrame,
     variable_name: str,
-    feature_name: str,
+    aggregation: Aggregation,
     transformation: Optional[str] = None,
     pre_transform_addition: np.float32 = 0,
     unique_site_id_keys: Union[list[str], str] = "wmo_id",
 ) -> pd.DataFrame:
-    """Prepare features that require computation from the input DataFrame.
+    """Add a column holding an aggregation of a variable over the ensemble.
 
-    Options available are mean, standard deviation, min, max, percentiles and a
-    members above and a members below count of the input feature, the day of year,
-    sine of day of year, cosine of day of year, hour of day, sine of hour of day
-    and cosine of hour of day.
-
-    When computing the mean or standard deviation,
-    these will be computed over either the percentile or realization column,
-    depending upon which is available. When a percentile column is provided, the
-    expectation is that these percentiles are equally spaced between 0 and 100, so that
-    these percentiles can be treated as being equally likely.
+    The aggregation is computed over either the percentile or realization column,
+    depending upon which is available, for each forecast reference time,
+    forecast period and site. When a percentile column is provided, the
+    expectation is that these percentiles are equally spaced between 0 and 100, so
+    that these percentiles can be treated as being equally likely.
 
     Args:
         df: Input DataFrame.
-        variable_name: Name of the variable to be used for the computation.
-        feature_name: Feature to be computed. Options are "mean", "std", "min", "max",
-            "percentile_<perc>" where <perc> is the required percentile between 0 and
-            100, "members_below_<threshold>" where <threshold> is the threshold value
-            to count the number of members below, "members_above_<threshold>" where
-            <threshold> is the threshold value to count the number of members above,
-            "day_of_year", "day_of_year_sin", "day_of_year_cos", "hour_of_day",
-            "hour_of_day_sin" and "hour_of_day_cos".
+        variable_name: Name of the variable to be aggregated.
+        aggregation: Aggregation to be computed.
         transformation: Transformation to be applied to the data before fitting. This
             is only used when computing members_below or members_above features.
         pre_transform_addition: Value to be added before transformation. This is only
@@ -261,84 +260,54 @@ def prep_feature(
         unique_site_id_keys: The names of the coordinates that uniquely identify
             each site, e.g. "wmo_id" or ["latitude", "longitude"].
     Returns:
-        df: DataFrame with the computed feature added.
+        df: DataFrame with the column "<variable_name>_<aggregation>" added.
     Raises:
         ValueError: If all computed values for the feature are NaN.
     """
-    # TODO - diagnostic aggregations
-    if (
-        feature_name in ["mean", "std", "min", "max"]
-        or feature_name.startswith("percentile_")
-        or feature_name.startswith("members_below")
-        or feature_name.startswith("members_above")
+    if isinstance(unique_site_id_keys, str):
+        unique_site_id_keys = [unique_site_id_keys]
+
+    # Transform the threshold the same way that the underlying data was
+    # If there is no transformation, then default to the function float(x), which leaves x unchanged
+    # Else apply the transformation to the threshold
+    threshold_transform_func = float
+    if transformation is not None:
+
+        def threshold_transform_func(threshold):
+            return apply_transformation(
+                threshold, transformation, pre_transform_addition
+            )
+
+    groupby_cols = ["forecast_reference_time", "forecast_period", *unique_site_id_keys]
+    column_name = f"{variable_name}_{aggregation}"
+    df[column_name] = aggregation.apply(
+        df.groupby(groupby_cols)[variable_name],
+        threshold_transform=threshold_transform_func,
+    )
+
+    if df[column_name].isnull().all():
+        msg = (
+            f"All computed values for feature '{aggregation}' "
+            f"and variable '{variable_name}' are NaN."
+        )
+        raise ValueError(msg)
+    return df
+
+
+def add_time_feature(df: pd.DataFrame, feature: TimeFeature) -> pd.DataFrame:
+    """Add a column computed from the "time" column of the DataFrame.
+
+    Args:
+        df: Input DataFrame.
+        feature: Time feature to be computed.
+    Returns:
+        df: DataFrame with the feature added as a column named after the feature.
+    """
+    if feature in (
+        TimeFeature.DAY_OF_YEAR,
+        TimeFeature.DAY_OF_YEAR_SIN,
+        TimeFeature.DAY_OF_YEAR_COS,
     ):
-        if isinstance(unique_site_id_keys, str):
-            unique_site_id_keys = [unique_site_id_keys]
-        representation_name = [
-            n for n in ["percentile", "realization"] if n in df.columns
-        ][0]
-        groupby_cols = [
-            "forecast_reference_time",
-            "forecast_period",
-            *unique_site_id_keys,
-        ]
-        if representation_name == "percentile":
-            quantile_check(df)
-
-        # For a subset of the input DataFrame compute the mean or standard deviation
-        # over the representation column, grouped by the groupby columns.
-        subset_col = f"{variable_name}_{feature_name}"
-        if feature_name in ["min", "max", "mean", "std"]:
-            df[subset_col] = df.groupby(groupby_cols)[variable_name].transform(
-                feature_name
-            )
-        elif feature_name.startswith("members_below"):
-            threshold = float(feature_name.split("_")[2])
-            if transformation is not None:
-                threshold = apply_transformation(
-                    threshold, transformation, pre_transform_addition
-                )
-            orig_dtype = df[variable_name].dtype
-            df[subset_col] = (
-                df.groupby(groupby_cols)[variable_name]
-                .transform(lambda x: (x < threshold).sum())
-                .astype(orig_dtype)
-            )
-        elif feature_name.startswith("members_above"):
-            threshold = float(feature_name.split("_")[2])
-            if transformation is not None:
-                threshold = apply_transformation(
-                    threshold, transformation, pre_transform_addition
-                )
-            orig_dtype = df[variable_name].dtype
-            df[subset_col] = (
-                df.groupby(groupby_cols)[variable_name]
-                .transform(lambda x: (x > threshold).sum())
-                .astype(orig_dtype)
-            )
-        elif feature_name.startswith("percentile_"):
-            perc = float(feature_name.split("_")[1])
-            orig_dtype = df[variable_name].dtype
-            df[subset_col] = (
-                df.groupby(groupby_cols)[variable_name]
-                .transform(lambda x: x.quantile(perc / 100.0))
-                .astype(orig_dtype)
-            )
-
-        if feature_name == "std":
-            # If all values are identical for a group, std will be NaN.
-            # Replace these NaNs with 0.
-            df[subset_col] = df[subset_col].fillna(value=0)
-
-        if df[subset_col].isnull().all():
-            msg = (
-                f"All computed values for feature '{feature_name}' "
-                f"and variable '{variable_name}' are NaN."
-            )
-            raise ValueError(msg)
-
-    # TODO - time aggregations
-    elif feature_name in ["day_of_year", "day_of_year_sin", "day_of_year_cos"]:
         # For a large DataFrame, the strftime("%j") computation can take a noticeable
         # amount of time, so this computation is done once for each unique time.
         unique_times = df["time"].drop_duplicates()
@@ -346,18 +315,17 @@ def prep_feature(
         doy_map = pd.Series(doy_values, index=unique_times.values)
         day_of_year = df["time"].map(doy_map)
 
-        if feature_name == "day_of_year":
-            df[feature_name] = day_of_year
-        elif feature_name == "day_of_year_sin":
-            df[feature_name] = np.sin(
+        if feature == TimeFeature.DAY_OF_YEAR:
+            df[str(feature)] = day_of_year
+        elif feature == TimeFeature.DAY_OF_YEAR_SIN:
+            df[str(feature)] = np.sin(
                 2 * np.pi * day_of_year.values / (DAYS_IN_YEAR + 1)
             ).astype(np.float32)
-        elif feature_name == "day_of_year_cos":
-            df[feature_name] = np.cos(
+        else:
+            df[str(feature)] = np.cos(
                 2 * np.pi * day_of_year.values / (DAYS_IN_YEAR + 1)
             ).astype(np.float32)
-    # TODO - time aggregations
-    elif feature_name in ["hour_of_day", "hour_of_day_sin", "hour_of_day_cos"]:
+    else:
         # For hour_of_day, unlike day_of_year, the hour attribute doesn't require
         # computation, therefore there is no benefit to creating the separate DataFrame
         # and merging it back into the DataFrame.
@@ -365,22 +333,21 @@ def prep_feature(
             hour_of_day = np.int32(df["time"].iloc[0].hour)
         else:
             hour_of_day = np.array(df["time"].dt.hour, dtype=np.int32)
-        if feature_name == "hour_of_day":
-            feature_values = hour_of_day
-        elif feature_name == "hour_of_day_sin":
-            feature_values = np.sin(2 * np.pi * hour_of_day / HOURS_IN_DAY).astype(
+        if feature == TimeFeature.HOUR_OF_DAY:
+            df[str(feature)] = hour_of_day
+        elif feature == TimeFeature.HOUR_OF_DAY_SIN:
+            df[str(feature)] = np.sin(2 * np.pi * hour_of_day / HOURS_IN_DAY).astype(
                 np.float32
             )
-        elif feature_name == "hour_of_day_cos":
-            feature_values = np.cos(2 * np.pi * hour_of_day / HOURS_IN_DAY).astype(
+        else:
+            df[str(feature)] = np.cos(2 * np.pi * hour_of_day / HOURS_IN_DAY).astype(
                 np.float32
             )
-        df[feature_name] = feature_values
     return df
 
 
 def sanitise_forecast_dataframe(
-    df: pd.DataFrame, feature_config: dict[str, list[str]]
+    df: pd.DataFrame, features: QRFFeatures
 ) -> pd.DataFrame:
     """Sanitise the forecast DataFrame by removing columns that are no longer
     required. Following the computation of e.g. the mean or standard deviation,
@@ -390,29 +357,16 @@ def sanitise_forecast_dataframe(
 
     Args:
         df: Input DataFrame, potentially including some computed features.
-        feature_config: Feature configuration defining the features to be used for QRF.
+        features: Features to be used for QRF.
     """
     representation_name = [n for n in ["percentile", "realization"] if n in df.columns][
         0
     ]
-    collapsed_features = []
-    for key, values in feature_config.items():
-        collapsed_features.extend(
-            [
-                key
-                for v in values
-                if v in ["mean", "std", "min", "max"]
-                or v.startswith("percentile_")
-                or v.startswith("members_below")
-                or v.startswith("members_above")
-            ]
-        )
-    collapsed_features = list(set(collapsed_features))
     # Subset the dataframe by the first value of the representation column
     # and drop the representation column and any features where the original variable
     # is no longer required. This reduces the size of the DataFrame e.g. if there are
     # 3 percentiles initially, the subsetted dataframe will be 1/3 of the size.
-    cols_to_drop = {representation_name, *collapsed_features}
+    cols_to_drop = {representation_name, *features.diagnostic_names}
     keep_cols = [c for c in df.columns if c not in cols_to_drop]
     df = df.loc[df[representation_name] == df[representation_name].iloc[0], keep_cols]
     return df
@@ -450,17 +404,17 @@ def _drop_nans_from_forecast_df(
 
 def prep_features_from_config(
     df: pd.DataFrame,
-    feature_config: dict[str, list[str]],
+    features: QRFFeatures,
     transformation: Optional[str] = None,
     pre_transform_addition: np.float32 = 0,
     unique_site_id_keys: Union[list[str], str] = "wmo_id",
 ) -> tuple[pd.DataFrame, list[str]]:
-    """Process the feature_config to prepare the features as required and return the
-    expected column names that will be used as features with the QRF.
+    """Prepare the features as required and return the expected column names that
+    will be used as features with the QRF.
 
     Args:
         df: Input DataFrame.
-        feature_config: Feature configuration defining the features to be used for QRF.
+        features: Features to be used for QRF.
         transformation: Transformation to be applied to the data before fitting. This
             is only used when computing members_below or members_above features.
         pre_transform_addition: Value to be added before transformation. This is only
@@ -471,51 +425,39 @@ def prep_features_from_config(
         Processed DataFrame and a list of expected column names that will be used as
         features with the QRF.
     Raises:
-        ValueError: If a variable expected in the feature_config is not present in
-        the DataFrame e.g. "surface temperature".
-        ValueError: If a feature expected for a specific variable in the feature_config
-        is not supported e.g. "interquartile_range".
+        ValueError: If a diagnostic, static feature or location feature is not
+        present in the DataFrame e.g. "surface temperature".
     """
     if isinstance(unique_site_id_keys, str):
         unique_site_id_keys = [unique_site_id_keys]
 
-    feature_column_names = []
-    # TODO - if we don't already have the features we prepare them
-    for variable_name in feature_config.keys():
-        if variable_name not in df.columns:
-            msg = f"Feature '{variable_name}' is not present in the forecast DataFrame."
+    required_columns = [
+        *features.diagnostic_names,
+        *features.static_features,
+        *map(str, features.location_features),
+    ]
+    for column in required_columns:
+        if column not in df.columns:
+            msg = f"Feature '{column}' is not present in the forecast DataFrame."
             raise ValueError(msg)
-        for feature_name in feature_config[variable_name]:
-            df = prep_feature(
+
+    if features.diagnostics and "percentile" in df.columns:
+        quantile_check(df)
+
+    for diagnostic in features.diagnostics:
+        for aggregation in diagnostic.aggregations:
+            df = add_aggregation(
                 df,
-                variable_name,
-                feature_name,
+                diagnostic.name,
+                aggregation,
                 transformation=transformation,
                 pre_transform_addition=pre_transform_addition,
                 unique_site_id_keys=unique_site_id_keys,
             )
-            if (
-                feature_name in ["mean", "std", "min", "max"]
-                or feature_name.startswith("percentile_")
-                or feature_name.startswith("members_below")
-                or feature_name.startswith("members_above")
-            ):
-                feature_column_names.append(f"{variable_name}_{feature_name}")
-            # TOD - don't mess with the variable names if they are there already
-            elif feature_name in ["static"]:
-                feature_column_names.append(variable_name)
-            elif feature_name in df.columns:
-                # For example, latitude, longitude, altitude, day_of_year, which
-                # are not tied to a specific variable.
-                feature_column_names.append(feature_name)
-            else:
-                msg = (
-                    f"Feature '{feature_name}' for variable "
-                    f"'{variable_name}' is not supported."
-                )
-                raise ValueError(msg)
+    for time_feature in features.time_features:
+        df = add_time_feature(df, time_feature)
 
-    return df, feature_column_names
+    return df, features.feature_column_names
 
 
 def _check_valid_transformation(transformation: str):
@@ -694,7 +636,7 @@ class TrainQuantileRegressionRandomForests(BasePlugin):
 
         forecast_df, feature_column_names = prep_features_from_config(
             forecast_df,
-            self.feature_config,
+            self.features,
             transformation=self.transformation,
             pre_transform_addition=self.pre_transform_addition,
             unique_site_id_keys=self.unique_site_id_keys,
@@ -706,7 +648,7 @@ class TrainQuantileRegressionRandomForests(BasePlugin):
             feature_column_names,
             self.valid_forecast_proportion,
         )
-        forecast_df = sanitise_forecast_dataframe(forecast_df, self.feature_config)
+        forecast_df = sanitise_forecast_dataframe(forecast_df, self.features)
 
         combined_df = forecast_df.merge(
             truth_df[merge_columns + ["ob_value"]], on=merge_columns, how="inner"
@@ -822,18 +764,20 @@ class ApplyQuantileRegressionRandomForests(PostProcessingPlugin):
 
         forecast_df, feature_column_names = prep_features_from_config(
             forecast_df,
-            self.feature_config,
+            self.features,
             transformation=self.transformation,
             pre_transform_addition=self.pre_transform_addition,
             unique_site_id_keys=self.unique_site_id_keys,
         )
 
-        forecast_df = sanitise_forecast_dataframe(forecast_df, self.feature_config)
+        forecast_df = sanitise_forecast_dataframe(forecast_df, self.features)
         feature_values = np.array(forecast_df[feature_column_names])
         del forecast_df
 
+        # The default interpolation changed in quantile-forest 1.5.0, so it is set
+        # explicitly to keep predictions independent of the installed version.
         calibrated_forecast = qrf_model.predict(
-            feature_values, quantiles=self.quantiles
+            feature_values, quantiles=self.quantiles, interpolation="linear"
         )
         calibrated_forecast = self._reverse_transformation(calibrated_forecast)
         calibrated_forecast = calibrated_forecast.astype(np.float32, copy=False)

@@ -14,7 +14,9 @@ import pandas as pd
 import pytest
 from iris.cube import Cube
 from iris.pandas import as_data_frame
+from packaging.version import Version
 from pandas.testing import assert_frame_equal
+from quantile_forest import __version__ as quantile_forest_version
 
 from improver.calibration.load_and_apply_quantile_regression_random_forest import (
     PrepareAndApplyQRF,
@@ -30,7 +32,6 @@ from improver.calibration.quantile_regression_random_forest import (
     TrainQuantileRegressionRandomForests,
     _check_valid_transformation,
     apply_transformation,
-    prep_feature,
     prep_features_from_config,
     quantile_forest_package_available,
     sanitise_forecast_dataframe,
@@ -223,6 +224,13 @@ def _create_ancil_file(return_cube: bool = False) -> Cube | pd.DataFrame:
     ).reset_index()
 
 
+def _prep_feature(df, variable_name, feature_name):
+    """Compute a single feature using prep_features_from_config."""
+    features = QRFFeatures.from_dict({variable_name: [feature_name]})
+    df, _ = prep_features_from_config(df, features)
+    return df
+
+
 def _run_train_qrf(
     feature_config,
     n_estimators,
@@ -345,15 +353,13 @@ def test_quantile_forest_package_available():
         ("hour_of_day", np.repeat(12, 6).astype(np.int32), np.int32),
         ("hour_of_day_sin", np.repeat(0, 6).astype(np.float32), np.float32),
         ("hour_of_day_cos", np.repeat(-1, 6).astype(np.float32), np.float32),
-        ("forecast_period", np.repeat(43200, 6).astype(np.int32), np.int32),
-        ("day_of_training_period", np.repeat(0, 6).astype(np.int32), np.int32),
         ("static", np.tile([2, 3], 3).astype(np.float32), np.float32),
     ],
 )
 def test_prep_feature_single_time(
     representation, feature_name, expected, expected_dtype
 ):
-    """Test the prep_feature function for a single time."""
+    """Test computing a feature with prep_features_from_config for a single time."""
     variable_name = "wind_speed_at_10m"
 
     forecast_reference_time = "20170101T0000Z"
@@ -372,7 +378,7 @@ def test_prep_feature_single_time(
     else:
         forecast_df = forecast_df.copy()
 
-    result = prep_feature(forecast_df, variable_name, feature_name)
+    result = _prep_feature(forecast_df, variable_name, feature_name)
 
     if feature_name in [
         "mean",
@@ -427,7 +433,7 @@ def test_prep_feature_invalid_percentiles(scenario):
     with pytest.raises(
         ValueError, match="Forecast percentiles must be equally spaced."
     ):
-        prep_feature(forecast_df, variable_name, "mean")
+        _prep_feature(forecast_df, variable_name, "mean")
 
 
 def test_prep_feature_nan_exception():
@@ -443,7 +449,7 @@ def test_prep_feature_nan_exception():
     forecast_df = _add_day_of_training_period(forecast_df)
 
     with pytest.raises(ValueError, match="All computed values for feature"):
-        prep_feature(forecast_df, variable_name, "mean")
+        _prep_feature(forecast_df, variable_name, "mean")
 
 
 @pytest.mark.parametrize(
@@ -485,17 +491,11 @@ def test_prep_feature_nan_exception():
             np.tile(np.repeat([0, -1], 6), 3).astype(np.float32),
             np.float32,
         ),
-        (
-            "forecast_period",
-            np.tile(np.repeat([21600, 43200], 6), 3).astype(np.int32),
-            np.int32,
-        ),
-        ("day_of_training_period", np.repeat([0, 1, 2], 12).astype(np.int32), np.int32),
         ("static", np.tile([2, 3], 18).astype(np.float32), np.float32),
     ],
 )
 def test_prep_feature_more_times(feature_name, expected, expected_dtype):
-    """Test the prep_feature function for multiple times."""
+    """Test computing a feature with prep_features_from_config for multiple times."""
     forecast_reference_times = [
         "20170101T0000Z",
         "20170101T0000Z",
@@ -534,7 +534,7 @@ def test_prep_feature_more_times(feature_name, expected, expected_dtype):
     else:
         forecast_df = forecast_df.copy()
 
-    result = prep_feature(forecast_df, variable_name, feature_name)
+    result = _prep_feature(forecast_df, variable_name, feature_name)
 
     if feature_name in [
         "mean",
@@ -577,7 +577,6 @@ def test_prep_feature_more_times(feature_name, expected, expected_dtype):
             "wind_speed_at_10m": ["latitude", "longitude"],
             "distance_to_water": ["static"],
         },
-        {"wind_speed_at_10m": ["latitude", "longitude", "height"]},
     ],
 )
 def test_sanitise_forecast_dataframe(feature_config):
@@ -609,7 +608,7 @@ def test_sanitise_forecast_dataframe(feature_config):
     expected = expected[expected["realization"] == 1]
     expected = expected.drop(columns=["realization"])
 
-    result = sanitise_forecast_dataframe(df, feature_config)
+    result = sanitise_forecast_dataframe(df, QRFFeatures.from_dict(feature_config))
     assert_frame_equal(result, expected)
 
 
@@ -653,11 +652,9 @@ def test_prep_features_from_config(feature_config):
     if "height" in expected:
         with pytest.raises(
             ValueError,
-            match=(
-                "Feature 'height' for variable 'wind_speed_at_10m' is not supported."
-            ),
+            match="Unsupported aggregation 'height'.",
         ):
-            prep_features_from_config(df, feature_config)
+            prep_features_from_config(df, QRFFeatures.from_dict(feature_config))
     elif "surface_temperature" in feature_config.keys():
         with pytest.raises(
             ValueError,
@@ -666,9 +663,10 @@ def test_prep_features_from_config(feature_config):
                 "in the forecast DataFrame."
             ),
         ):
-            prep_features_from_config(df, feature_config)
+            prep_features_from_config(df, QRFFeatures.from_dict(feature_config))
     else:
-        _, result_names = prep_features_from_config(df, feature_config)
+        features = QRFFeatures.from_dict(feature_config)
+        _, result_names = prep_features_from_config(df, features)
         assert result_names == expected
 
 
@@ -987,6 +985,14 @@ def test_apply_qrf(
     expected,
 ):
     """Test the ApplyQuantileRegressionRandomForests plugin."""
+    if (
+        Version(quantile_forest_version) >= Version("1.5.0")
+        and quantiles == [0.1, 0.5, 0.9]
+        and transformation is None
+    ):
+        # From 1.5.0, quantile-forest weights leaf samples by their bootstrap
+        # sample weights, which changes the predictions for this small forest.
+        expected = [[9.14, 9.3, 9.46], [6.35, 7.75, 9.15]]
     if len(quantiles) == 1:
         feature_config = {"wind_speed_at_10m": ["mean", "latitude", "longitude"]}
     else:
@@ -1101,3 +1107,22 @@ def test_apply_qrf_alternative_configs(
     assert result.shape == (2,)
     assert result.dtype == np.float32
     np.testing.assert_almost_equal(result, expected, decimal=2)
+
+
+def test_feature_column_names_preserve_configured_order():
+    """Test that columns follow the configuration, not the feature type."""
+    features = QRFFeatures.from_dict(
+        {
+            "wind_speed_at_10m": ["mean", "latitude", "std"],
+            "distance_to_water": ["static"],
+            "air_temperature": ["hour_of_day", "max"],
+        }
+    )
+    assert features.feature_column_names == [
+        "wind_speed_at_10m_mean",
+        "latitude",
+        "wind_speed_at_10m_std",
+        "distance_to_water",
+        "hour_of_day",
+        "air_temperature_max",
+    ]
