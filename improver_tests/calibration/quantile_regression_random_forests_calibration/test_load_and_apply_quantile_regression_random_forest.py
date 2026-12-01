@@ -13,6 +13,7 @@ from iris.cube import Cube, CubeList
 from improver.calibration.load_and_apply_quantile_regression_random_forest import (
     PrepareAndApplyQRF,
 )
+from improver.calibration.quantile_regression_random_forest import QRFFeatures
 from improver.ensemble_copula_coupling.ensemble_copula_coupling import (
     RebadgeRealizationsAsPercentiles,
 )
@@ -540,6 +541,20 @@ def test_missing_target_feature(set_up_for_unexpected):
             qrf_descriptors=qrf_descriptors,
         )
 
+@pytest.mark.parametrize("target_is_predictor", [True, False])
+def test_get_inputs_ignores_time_location_only_variables(target_is_predictor):
+    config = {"unused_diagnostic": ["latitude", "hour_of_day"]}
+    if target_is_predictor:
+        config["wind_speed_at_10m"] = ["mean"]
+    plugin = PrepareAndApplyQRF(config, "wind_speed_at_10m")
+    cube = _create_forecasts(
+        "20170103T0000Z", "20170103T1200Z", np.array([1, 2, 3]), return_cube=True
+    )
+    inputs, target = plugin._get_inputs(CubeList([cube]), qrf_model=object())
+    assert target is cube
+    assert len(inputs) == int(target_is_predictor)
+
+
 def test_missing_static_feature(set_up_for_unexpected):
     """Test PrepareAndApplyQRF plugin behaviour when a static feature is missing."""
     (
@@ -558,6 +573,7 @@ def test_missing_static_feature(set_up_for_unexpected):
         "distance_to_water": ["static"],
     }
     plugin.feature_config = feature_config
+    plugin.features = QRFFeatures.from_dict(feature_config)
     with pytest.raises(ValueError, match="The number of cubes loaded."):
         plugin(CubeList([forecast_cube]), qrf_descriptors=qrf_descriptors)
 
@@ -581,6 +597,7 @@ def test_unused_static_feature(set_up_for_unexpected):
         "wind_speed_at_10m": ["mean", "std", "latitude", "longitude"],
     }
     plugin.feature_config = feature_config
+    plugin.features = QRFFeatures.from_dict(feature_config)
     result = plugin(CubeList([forecast_cube, ancil_cube]), qrf_descriptors=qrf_descriptors)
     assert isinstance(result, Cube)
     assert result.name() == "wind_speed_at_10m"
@@ -606,6 +623,7 @@ def test_missing_dynamic_feature(set_up_for_unexpected):
         "air_temperature": ["mean", "std"],
     }
     plugin.feature_config = feature_config
+    plugin.features = QRFFeatures.from_dict(feature_config)
     with pytest.raises(ValueError, match="The number of cubes loaded."):
         plugin(CubeList([forecast_cube]), qrf_descriptors=qrf_descriptors)
 
@@ -629,6 +647,7 @@ def test_nonmatching_representation(set_up_for_unexpected):
         "air_temperature": ["mean", "std"],
     }
     plugin.feature_config = feature_config
+    plugin.features = QRFFeatures.from_dict(feature_config)
     dynamic_cube = _create_forecasts(
         "20170103T0000Z",
         "20170103T1200Z",

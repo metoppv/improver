@@ -13,6 +13,7 @@ from improver.calibration.load_and_train_quantile_regression_random_forest impor
     LoadForTrainQRF,
     PrepareAndTrainQRF,
 )
+from improver.calibration.quantile_regression_random_forest import QRFFeatures
 from improver.synthetic_data.set_up_test_cubes import set_up_spot_variable_cube
 
 pytest.importorskip("quantile_forest")
@@ -460,6 +461,38 @@ def test_add_static_features_uses_parsed_features(tmp_path, cube_source):
     result = plugin._add_static_features_from_cubes_to_df(forecast_df, cubes)
 
     pd.testing.assert_frame_equal(result, expected)
+
+
+def test_loading_ignores_time_location_only_variables(monkeypatch):
+    plugin = LoadForTrainQRF(
+        feature_config={
+            "air_temperature": ["mean"],
+            "unused_diagnostic": ["latitude", "hour_of_day"],
+        },
+        parquet_diagnostic_names=["temperature_at_screen_level"],
+        cf_names=["air_temperature"],
+        forecast_periods="6",
+        cycletime="20170103T0000Z",
+        training_length=1,
+        experiments=["latestblend"],
+    )
+    module = "improver.calibration.load_and_train_quantile_regression_random_forest"
+    monkeypatch.setattr(
+        f"{module}.split_netcdf_parquet_pickle",
+        lambda paths: (None, ["forecast.parquet", "truth.parquet"], None),
+    )
+    monkeypatch.setattr(
+        f"{module}.identify_parquet_type",
+        lambda paths: ("forecast.parquet", "truth.parquet"),
+    )
+    forecast = pd.DataFrame({"air_temperature": [280.0]})
+    truth = pd.DataFrame({"ob_value": [281.0]})
+    monkeypatch.setattr(plugin, "_read_parquet_files", lambda *args: (forecast, truth))
+
+    result_forecast, result_truth, _ = plugin.process([])
+
+    assert result_forecast is forecast
+    assert result_truth is truth
 
 
 def filter_forecast_periods(forecast_df, forecast_periods):
@@ -1050,6 +1083,7 @@ def test_unexpected_loading(
             "distance_to_water": ["static"],
         }
         plugin.feature_config = feature_config
+        plugin.features = QRFFeatures.from_dict(feature_config)
         with pytest.raises(ValueError, match="The features requested in the"):
             plugin.process(file_paths=file_paths)
     elif exception == "missing_dynamic_feature":
@@ -1058,6 +1092,7 @@ def test_unexpected_loading(
             "air_temperature": ["mean", "std"],
         }
         plugin.feature_config = feature_config
+        plugin.features = QRFFeatures.from_dict(feature_config)
         with pytest.raises(ValueError, match="The features requested in the"):
             plugin.process(file_paths=file_paths)
     elif exception == "incorrect_dynamic_feature_experiment":
@@ -1066,6 +1101,7 @@ def test_unexpected_loading(
             "air_temperature": ["mean", "std", "altitude"],
         }
         plugin.feature_config = feature_config
+        plugin.features = QRFFeatures.from_dict(feature_config)
         with pytest.raises(ValueError, match="The requested parquet diagnostic"):
             plugin(file_paths)
     elif exception == "no_percentile_realization":

@@ -417,10 +417,14 @@ class LoadForTrainQRF(PostProcessingPlugin):
 
         if cube_inputs is None:
             cube_inputs = iris.cube.CubeList()
+        required_columns = {
+            *self.features.diagnostic_names,
+            *self.features.static_features,
+        }
         missing_features = (
-            set(self.feature_config.keys())
+            required_columns
             - set(forecast_df.columns)
-            - set([c.name() for c in cube_inputs])
+            - {c.name() for c in cube_inputs}
         )
 
         if len(missing_features) > 0:

@@ -157,17 +157,21 @@ class PrepareAndApplyQRF(PostProcessingPlugin):
             forecast_cube = add_warning_comment(forecast_cube)
             return None, forecast_cube
 
-        if len(cube_inputs) < len(self.feature_config.keys()):
+        required_cube_names = {
+            *self.features.diagnostic_names,
+            *self.features.static_features,
+        }
+        if len(cube_inputs) < len(required_cube_names):
             msg = (
                 "The number of cubes loaded is fewer than the number of features "
                 "expected. The number of cubes loaded was: "
                 f"{len(cube_inputs)}. The number of features expected was: "
-                f"{len(self.feature_config.keys())}."
+                f"{len(required_cube_names)}."
             )
             raise ValueError(msg)
 
         # If target diagnostic not a feature in the training then remove.
-        if self.target_cf_name not in self.feature_config.keys():
+        if self.target_cf_name not in required_cube_names:
             cube_inputs.remove(forecast_cube)
 
         representations = []

@@ -196,6 +196,11 @@ class QRFFeatures:
             return cls.from_dict(json.load(file))
 
     @property
+    def diagnostic_names(self) -> tuple[str, ...]:
+        """Names of diagnostics whose values are used for aggregation."""
+        return tuple(d.name for d in self.diagnostics)
+
+    @property
     def feature_column_names(self) -> list[str]:
         """Feature columns ordered diagnostics, location, time, static. This can
         differ from the original dictionary order, which sets the model's column

@@ -85,6 +85,17 @@ def test_plugin_constructs_features(plugin_class, kwargs):
     assert plugin.features == QRFFeatures.from_dict(config)
 
 
+def test_diagnostic_names_excludes_static_and_time_location_only_variables():
+    features = QRFFeatures.from_dict(
+        {
+            "air_temperature": ["mean", "static"],
+            "distance_to_water": ["static"],
+            "unused_diagnostic": ["latitude", "hour_of_day"],
+        }
+    )
+    assert features.diagnostic_names == ("air_temperature",)
+
+
 @pytest.mark.parametrize("value", [-1, 101, np.nan, -np.inf, np.inf])
 def test_percentile_invalid(value):
     with pytest.raises(ValueError, match="Percentile must be between 0 and 100"):
