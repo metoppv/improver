@@ -521,26 +521,23 @@ class PrepareAndTrainQRF(PostProcessingPlugin):
         if cube_inputs is None or len(cube_inputs) == 0:
             return forecast_df
 
-        for feature_name, feature_list in self.feature_config.items():
-            for feature in feature_list:
-                if feature == "static":
-                    # Use the cube's data directly as a feature.
-                    constr = iris.Constraint(name=feature_name)
-                    # Static features can be provided either as a cube or as a column
-                    # in the forecast DataFrame.
-                    try:
-                        feature_cube = cube_inputs.extract_cube(constr)
-                    except iris.exceptions.ConstraintMismatchError:
-                        feature_cube = None
-                    if not feature_cube:
-                        continue
-                    forecast_df = add_static_feature_from_cube_to_df(
-                        forecast_df,
-                        feature_cube,
-                        feature_name,
-                        [*self.unique_site_id_keys],
-                        float_decimals=self.float_decimals,
-                    )
+        for feature_name in self.features.static_features:
+            constr = iris.Constraint(name=feature_name)
+            # Static features can be provided either as a cube or as a column
+            # in the forecast DataFrame.
+            try:
+                feature_cube = cube_inputs.extract_cube(constr)
+            except iris.exceptions.ConstraintMismatchError:
+                feature_cube = None
+            if not feature_cube:
+                continue
+            forecast_df = add_static_feature_from_cube_to_df(
+                forecast_df,
+                feature_cube,
+                feature_name,
+                [*self.unique_site_id_keys],
+                float_decimals=self.float_decimals,
+            )
         return forecast_df
 
     def filter_bad_sites(

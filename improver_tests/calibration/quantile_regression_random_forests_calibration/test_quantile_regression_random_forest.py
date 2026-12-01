@@ -16,9 +16,17 @@ from iris.cube import Cube
 from iris.pandas import as_data_frame
 from pandas.testing import assert_frame_equal
 
+from improver.calibration.load_and_apply_quantile_regression_random_forest import (
+    PrepareAndApplyQRF,
+)
+from improver.calibration.load_and_train_quantile_regression_random_forest import (
+    LoadForTrainQRF,
+    PrepareAndTrainQRF,
+)
 from improver.calibration.quantile_regression_random_forest import (
     ApplyQuantileRegressionRandomForests,
     Percentile,
+    QRFFeatures,
     TrainQuantileRegressionRandomForests,
     _check_valid_transformation,
     apply_transformation,
@@ -38,6 +46,43 @@ LONGITUDE = [0.1, 10.9]
 WMO_ID = ["00001", "00002"]
 
 iris.FUTURE.pandas_ndim = True
+
+
+@pytest.mark.parametrize(
+    "plugin_class, kwargs",
+    [
+        (
+            LoadForTrainQRF,
+            {
+                "parquet_diagnostic_names": ["temperature"],
+                "cf_names": ["air_temperature"],
+                "forecast_periods": "6",
+                "cycletime": "20170101T0000Z",
+                "training_length": 1,
+                "experiments": ["test"],
+            },
+        ),
+        (PrepareAndTrainQRF, {"target_cf_name": "air_temperature"}),
+        (
+            TrainQuantileRegressionRandomForests,
+            {"target_name": "air_temperature", "n_estimators": 1},
+        ),
+        (PrepareAndApplyQRF, {"target_cf_name": "air_temperature"}),
+        (
+            ApplyQuantileRegressionRandomForests,
+            {"target_name": "air_temperature", "quantiles": [0.5]},
+        ),
+    ],
+)
+def test_plugin_constructs_features(plugin_class, kwargs):
+    config = {
+        "air_temperature": ["mean", "percentile_90", "latitude", "hour_of_day"],
+        "distance_to_water": ["static"],
+    }
+    plugin = plugin_class(feature_config=config, **kwargs)
+    assert plugin.feature_config is config
+    assert isinstance(plugin.features, QRFFeatures)
+    assert plugin.features == QRFFeatures.from_dict(config)
 
 
 @pytest.mark.parametrize("value", [-1, 101, np.nan, -np.inf, np.inf])

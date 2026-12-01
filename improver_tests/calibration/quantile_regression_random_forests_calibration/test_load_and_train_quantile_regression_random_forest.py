@@ -431,6 +431,37 @@ def _create_ancil_file(tmp_path, site_ids):
     return output_path, cube
 
 
+@pytest.mark.parametrize("cube_source", ["matching", "unrelated", "empty", "none"])
+def test_add_static_features_uses_parsed_features(tmp_path, cube_source):
+    plugin = PrepareAndTrainQRF(
+        feature_config={
+            "air_temperature": ["mean"],
+            "distance_to_water": ["static"],
+            "wind_from_direction": ["static"],
+        },
+        target_cf_name="air_temperature",
+    )
+    # Ensure this operation uses the parsed object rather than the legacy dictionary.
+    plugin.feature_config = {}
+    forecast_df = pd.DataFrame(
+        {"wmo_id": SITE_ID, "wind_from_direction": np.full(len(SITE_ID), 90.0)}
+    )
+    expected = forecast_df.copy()
+    if cube_source in ["matching", "unrelated"]:
+        _, cube = _create_ancil_file(tmp_path, SITE_ID)
+        if cube_source == "matching":
+            expected["distance_to_water"] = cube.data
+        else:
+            cube.rename("air_temperature")
+        cubes = iris.cube.CubeList([cube])
+    else:
+        cubes = None if cube_source == "none" else iris.cube.CubeList()
+
+    result = plugin._add_static_features_from_cubes_to_df(forecast_df, cubes)
+
+    pd.testing.assert_frame_equal(result, expected)
+
+
 def filter_forecast_periods(forecast_df, forecast_periods):
     """Filter the forecast DataFrame to only include the requested forecast periods.
 
