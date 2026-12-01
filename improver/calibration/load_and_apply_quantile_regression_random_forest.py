@@ -19,6 +19,7 @@ from improver import PostProcessingPlugin
 from improver.calibration import add_static_feature_from_cube_to_df, add_warning_comment
 from improver.calibration.quantile_regression_random_forest import (
     ApplyQuantileRegressionRandomForests,
+    QRFFeatures,
     quantile_forest_package_available,
 )
 from improver.ensemble_copula_coupling.utilities import choose_set_of_percentiles
@@ -91,6 +92,7 @@ class PrepareAndApplyQRF(PostProcessingPlugin):
                 If provided, must be a non-negative float. Defaults to None.
         """
         self.feature_config = feature_config
+        self.features = QRFFeatures.from_dict(feature_config)
         self.target_cf_name = target_cf_name
         self.unique_site_id_keys = unique_site_id_keys
         self.cycletime = cycletime

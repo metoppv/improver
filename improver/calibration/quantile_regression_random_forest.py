@@ -149,6 +149,9 @@ class DiagnosticFeatures:
 class QRFFeatures:
     """The features used by a quantile regression random forest.
 
+    QRF plugins expose this parsed configuration as ``features`` alongside the
+    original ``feature_config`` dictionary used by existing processing.
+
     Attributes:
         static_features: Variables used directly as columns, e.g. ancillaries.
         diagnostics: Diagnostics, each with its aggregations.
@@ -601,6 +604,7 @@ class TrainQuantileRegressionRandomForests(BasePlugin):
 
         self.target_name = target_name
         self.feature_config = feature_config
+        self.features = QRFFeatures.from_dict(feature_config)
         self.n_estimators = n_estimators
         self.max_depth = max_depth
         self.max_samples = max_samples
@@ -754,6 +758,7 @@ class ApplyQuantileRegressionRandomForests(PostProcessingPlugin):
         """
         self.target_name = target_name
         self.feature_config = feature_config
+        self.features = QRFFeatures.from_dict(feature_config)
         self.quantiles = quantiles
         self.transformation = transformation
         _check_valid_transformation(self.transformation)

@@ -24,6 +24,7 @@ from improver.calibration import (
     split_netcdf_parquet_pickle,
 )
 from improver.calibration.quantile_regression_random_forest import (
+    QRFFeatures,
     TrainQuantileRegressionRandomForests,
     quantile_forest_package_available,
 )
@@ -88,9 +89,12 @@ class LoadForTrainQRF(PostProcessingPlugin):
         """
         self.quantile_forest_installed = quantile_forest_package_available()
         self.feature_config = feature_config
+        self.features = QRFFeatures.from_dict(feature_config)
         self.parquet_diagnostic_names = parquet_diagnostic_names
         self.cf_names = cf_names
-        self.forecast_periods = forecast_periods
+        self.forecast_periods = (
+            forecast_periods  # TODO - move forecast_periods to __init__
+        )
         self.cycletime = cycletime
         self.training_length = training_length
         self.experiments = experiments
@@ -111,7 +115,9 @@ class LoadForTrainQRF(PostProcessingPlugin):
             )
             raise ValueError(msg)
 
-    def _parse_forecast_periods(self) -> list[int]:
+    def _parse_forecast_periods(
+        self,
+    ) -> list[int]:  # TODO - move forecast_periods to __init__
         """Parse the forecast periods argument to produce a list of forecast periods
         in seconds.
 
@@ -177,7 +183,7 @@ class LoadForTrainQRF(PostProcessingPlugin):
         self,
         forecast_table_path: pathlib.Path | str,
         truth_table_path: pathlib.Path | str,
-        forecast_periods: list[int],
+        forecast_periods: list[int],  # TODO - move forecast_periods to __init__
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
         """Read the forecast and truth data from parquet files.
         self.quantile_forest_installed = quantile_forest_package_available()
@@ -202,16 +208,21 @@ class LoadForTrainQRF(PostProcessingPlugin):
         import pyarrow as pa
         import pyarrow.parquet as pq
 
-        cycletimes = []
+        # build filters for parquet loading - blend_times, and forecast_periods_ns
+        # TODO - move to functions
+        blend_times = []
         for forecast_period in forecast_periods:
             # Load forecasts from parquet file filtering by diagnostic and blend_time.
-            cycletimes.extend(
+            blend_times.extend(
                 get_training_period_cycles(
                     self.cycletime, forecast_period, self.training_length
                 )
             )
-        cycletimes = list(set(cycletimes))
+        blend_times = list(set(blend_times))
+        forecast_periods_ns = sorted({int(fp * 1e9) for fp in forecast_periods})
 
+        # build schema for parquet loading
+        # TODO - move the schema generation to a function
         parquet_files = sorted(Path(forecast_table_path).glob("**/*.parquet"))
         altered_schema = None
         for parquet_file in parquet_files:
@@ -228,6 +239,7 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 )
                 break
 
+        # the raise can happen in the function
         if altered_schema is None:
             msg = (
                 "The forecast parquet files are expected to contain either a "
@@ -237,13 +249,15 @@ class LoadForTrainQRF(PostProcessingPlugin):
             raise ValueError(msg)
 
         forecast_df = None
+        # TODO - read_and_normalise_parquet
         for parquet_diagnostic_name, cf_name, experiment in zip(
             self.parquet_diagnostic_names, self.cf_names, self.experiments
         ):
             filters = [
                 [
                     ("diagnostic", "==", parquet_diagnostic_name),
-                    ("blend_time", "in", cycletimes),
+                    ("blend_time", "in", blend_times),
+                    ("forecast_period", "in", forecast_periods_ns),
                     ("experiment", "==", experiment),
                 ]
             ]
@@ -292,7 +306,7 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 cf_name,
                 merge_on,
             )
-
+        # TODO - get rid of this
         seconds_to_ns = 1e9
         forecast_df = forecast_df[
             forecast_df["forecast_period"].isin(
@@ -301,6 +315,7 @@ class LoadForTrainQRF(PostProcessingPlugin):
         ].reset_index(drop=True)
 
         # Convert df columns from ns to pandas timestamp object.
+        # TODO - move to pyarrow
         for column in ["time", "forecast_reference_time", "blend_time"]:
             forecast_df[column] = pd.to_datetime(
                 forecast_df[column], unit="ns", utc=True
@@ -386,10 +401,12 @@ class LoadForTrainQRF(PostProcessingPlugin):
             warnings.warn(msg)
             return None, None, None
 
+        # TODO - move to the init
         forecast_periods = self._parse_forecast_periods()
         forecast_df, truth_df = self._read_parquet_files(
             forecast_table_path, truth_table_path, forecast_periods
         )
+
         if forecast_df is None:
             msg = (
                 "The forecast parquet files are empty after filtering. "
@@ -451,6 +468,7 @@ class PrepareAndTrainQRF(PostProcessingPlugin):
             kwargs: Additional keyword arguments for the quantile regression model.
         """
         self.feature_config = feature_config
+        self.features = QRFFeatures.from_dict(feature_config)
         self.target_cf_name = target_cf_name
         self.n_estimators = n_estimators
         self.max_depth = max_depth
