@@ -310,7 +310,7 @@ class LoadForTrainQRF(PostProcessingPlugin):
         seconds_to_ns = 1e9
         forecast_df = forecast_df[
             forecast_df["forecast_period"].isin(
-                np.array(forecast_periods) * seconds_to_ns
+                pd.to_timedelta(np.array(forecast_periods), unit="s")
             )
         ].reset_index(drop=True)
 
@@ -333,9 +333,6 @@ class LoadForTrainQRF(PostProcessingPlugin):
             schema=CalibrationSchemas().TRUTH_SCHEMA,
             engine="pyarrow",
         )
-
-        truth_df["time"] = pd.to_datetime(truth_df["time"], unit="ns", utc=True)
-        truth_df["time"] = truth_df["time"].astype("datetime64[ns, UTC]")
 
         truth_df = self._strip_unique_site_id_whitespace(truth_df)
 
@@ -384,6 +381,8 @@ class LoadForTrainQRF(PostProcessingPlugin):
 
         """
         if not self.quantile_forest_installed:
+            msg = "The quantile-forest package is not installed. Skipping training of Quantile Regression Random Forests."
+            warnings.warn(msg)
             return None, None, None
         cube_inputs, parquets, _ = split_netcdf_parquet_pickle(file_paths)
 
