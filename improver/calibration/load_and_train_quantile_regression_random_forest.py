@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Optional, Union
 
 import iris
-import numpy as np
 import pandas as pd
 
 from improver import PostProcessingPlugin
@@ -161,6 +160,7 @@ class LoadForTrainQRF(PostProcessingPlugin):
         forecast_periods = sorted(set(all_periods))
         return [fp * SECONDS_IN_HOUR for fp in forecast_periods]
 
+    # TODO - move to pyarrow
     def _strip_unique_site_id_whitespace(self, df: pd.DataFrame) -> pd.DataFrame:
         """Strip whitespace from string-valued unique site ID columns. This is
         to ensure that additional whitespace doesn't prevent sites from matching
@@ -178,6 +178,38 @@ class LoadForTrainQRF(PostProcessingPlugin):
             if key in df.columns and pd.api.types.is_string_dtype(df[key]):
                 df[key] = df[key].str.strip()
         return df
+
+    def _forecast_merge_columns(self, representation: Optional[str]) -> list[str]:
+        columns = [
+            *self.unique_site_id_keys,
+            "forecast_reference_time",
+            "forecast_period",
+        ]
+        if representation is not None:
+            columns.append(representation)
+        return columns
+
+    def _forecast_columns_to_load(
+        self, representation: Optional[str], is_first_file: bool
+    ) -> list[str]:
+        columns = [*self._forecast_merge_columns(representation), "forecast"]
+
+        # first parquet file - also load location_features and "time" for time_features
+        if is_first_file:
+            columns.extend(
+                [
+                    "time",
+                    *map(str, self.features.location_features),
+                ]
+            )
+        return list(dict.fromkeys(columns))
+
+    def _truth_columns_to_load(self) -> list[str]:
+        return [
+            *self.unique_site_id_keys,
+            "time",
+            "ob_value",
+        ]
 
     def _read_parquet_files(
         self,
@@ -205,9 +237,6 @@ class LoadForTrainQRF(PostProcessingPlugin):
             ValueError: If the truth parquet file does not contain the expected
                 fields.
         """
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-
         # build filters for parquet loading - blend_times and forecast_periods
         # TODO - move to functions
         blend_times = []
@@ -219,32 +248,9 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 )
             )
         blend_times = list(set(blend_times))
-        # build schema for parquet loading
-        # TODO - move the schema generation to a function
         parquet_files = sorted(Path(forecast_table_path).glob("**/*.parquet"))
-        altered_schema = None
-        for parquet_file in parquet_files:
-            schema = pq.read_schema(parquet_file)
-            if schema.get_all_field_indices("percentile"):
-                altered_schema = CalibrationSchemas().FORECAST_SCHEMA
-                break
-            if schema.get_all_field_indices("realization"):
-                altered_schema = CalibrationSchemas().FORECAST_SCHEMA.remove(
-                    CalibrationSchemas().FORECAST_SCHEMA.get_field_index("percentile")
-                )
-                altered_schema = altered_schema.append(
-                    pa.field("realization", pa.int64())
-                )
-                break
-
-        # the raise can happen in the function
-        if altered_schema is None:
-            msg = (
-                "The forecast parquet files are expected to contain either a "
-                "'percentile' or 'realization' field. Neither was found in any "
-                f"candidate file under: {forecast_table_path}."
-            )
-            raise ValueError(msg)
+        schema = CalibrationSchemas.forecast_schema(parquet_files)
+        representation = "percentile" if "percentile" in schema.names else "realization"
 
         forecast_df = None
         # TODO - read_and_normalise_parquet
@@ -260,14 +266,20 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 ]
             ]
 
-            additional_df = pd.read_parquet(
+            columns_to_load = self._forecast_columns_to_load(
+                representation=representation, is_first_file=forecast_df is None
+            )
+
+            # TODO look at parallelisation options for pyarrow reading - currently seems to parallelise
+            df = pd.read_parquet(
                 forecast_table_path,
                 filters=filters,
-                schema=altered_schema,
+                schema=schema,
+                columns=columns_to_load,
                 engine="pyarrow",
             )
 
-            if additional_df.empty:
+            if df.empty:
                 if forecast_df is None:
                     return None, None
                 msg = (
@@ -277,46 +289,38 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 raise ValueError(msg)
 
             # Single shared strip call for every forecast dataframe loaded.
-            additional_df = self._strip_unique_site_id_whitespace(additional_df)
+            df = self._strip_unique_site_id_whitespace(df)
 
+            df.rename(columns={"forecast": cf_name}, inplace=True)
+
+            # first parquet files - no need to merge anything - assign to forecast_df
             if forecast_df is None:
-                additional_df.rename(columns={"forecast": cf_name}, inplace=True)
-                forecast_df = additional_df
+                forecast_df = df
                 continue
 
-            representation = (
-                "percentile" if "percentile" in additional_df.columns else "realization"
-            )
-            merge_on = [
-                *self.unique_site_id_keys,
-                "forecast_reference_time",
-                "forecast_period",
-                representation,
-            ]
-
+            # subsequent parquet files - need to merge into forecast_df
+            merge_on = self._forecast_merge_columns(representation).copy()
             # If e.g. percentile is all NaN as this is a deterministic diagnostic, remove this column.
-            if additional_df[representation].isna().all():
+            if representation is not None and df[representation].isna().all():
                 merge_on.remove(representation)
 
             forecast_df = add_feature_from_df_to_df(
                 forecast_df,
-                additional_df.rename(columns={"forecast": cf_name}),
+                df,
                 cf_name,
                 merge_on,
             )
-        # TODO - get rid of this
-        forecast_df = forecast_df[
-            forecast_df["forecast_period"].isin(
-                pd.to_timedelta(np.array(forecast_periods), unit="s")
-            )
-        ].reset_index(drop=True)
+
+        # TODO - what is the index - is it helpful for the adding of features, can we reset earlier?
+        forecast_df = forecast_df.reset_index(drop=True)
 
         # Load truths from parquet file filtering by diagnostic.
         filters = [[("diagnostic", "==", self.parquet_diagnostic_names[0])]]
         truth_df = pd.read_parquet(
             truth_table_path,
             filters=filters,
-            schema=CalibrationSchemas().TRUTH_SCHEMA,
+            schema=CalibrationSchemas.truth_schema(),
+            columns=self._truth_columns_to_load(),
             engine="pyarrow",
         )
 
@@ -370,6 +374,8 @@ class LoadForTrainQRF(PostProcessingPlugin):
             msg = "The quantile-forest package is not installed. Skipping training of Quantile Regression Random Forests."
             warnings.warn(msg)
             return None, None, None
+
+        # identify ancillary cubes, forecast and truth parquets from inputs
         cube_inputs, parquets, _ = split_netcdf_parquet_pickle(file_paths)
 
         # If there are no parquet files, return None.

@@ -534,6 +534,7 @@ def amend_expected_forecast_df(
     cf_names,
     representation,
     site_id,
+    feature_config=None,
 ):
     """Amend the expected forecast DataFrame to match the output of the plugin."""
     forecast_df = filter_forecast_periods(forecast_df, forecast_periods)
@@ -576,14 +577,32 @@ def amend_expected_forecast_df(
         forecast_df["realization"] = forecast_df["realization"].astype(np.int64)
 
     forecast_df.rename(columns={"forecast": "air_temperature"}, inplace=True)
+    if feature_config is not None:
+        location_features = QRFFeatures.from_dict(feature_config).location_features
+        columns = [
+            *site_id,
+            "forecast_reference_time",
+            "forecast_period",
+            representation,
+            cf_names[0],
+            "time",
+            *map(str, location_features),
+            *cf_names[1:],
+        ]
+        forecast_df = forecast_df.loc[:, list(dict.fromkeys(columns))]
     return forecast_df
 
 
-def amend_expected_truth_df(truth_df, parquet_diagnostic_name):
+def amend_expected_truth_df(truth_df, parquet_diagnostic_name, site_id=None):
     """Amend the expected truth DataFrame to match the output of the plugin."""
     truth_df = truth_df[truth_df["diagnostic"] == parquet_diagnostic_name]
     truth_df["time"] = pd.to_datetime(truth_df["time"], utc=True)
     truth_df["time"] = truth_df["time"].astype("datetime64[s, UTC]")
+    if site_id is not None:
+        if isinstance(site_id, str):
+            site_id = [site_id]
+        columns = [*site_id, "time", "ob_value"]
+        truth_df = truth_df.loc[:, list(dict.fromkeys(columns))]
     return truth_df
 
 
@@ -692,9 +711,10 @@ def test_load_for_qrf(
         cf_names,
         representation,
         site_id,
+        feature_config,
     )
     expected_truth_df = amend_expected_truth_df(
-        expected_truth_df, "temperature_at_screen_level"
+        expected_truth_df, "temperature_at_screen_level", site_id
     )
 
     # Create an instance of LoadForTrainQRF with the required parameters
@@ -728,6 +748,78 @@ def test_load_for_qrf(
         np.testing.assert_almost_equal(cube_inputs[0].data, expected_cube.data)
 
 
+def test_load_for_qrf_projects_columns_and_pushes_filters(tmp_path, monkeypatch):
+    """Test that parquet reads project required columns and push down filters."""
+    forecast_path, _, _ = _create_multi_site_forecast_parquet_file(
+        tmp_path, representation="percentile"
+    )
+    truth_path, _ = _create_multi_site_truth_parquet_file(tmp_path)
+    feature_config = {
+        "air_temperature": ["mean", "std", "altitude"],
+        "wind_speed": ["mean", "std"],
+    }
+    plugin = LoadForTrainQRF(
+        experiments=["latestblend", "recentblend"],
+        feature_config=feature_config,
+        parquet_diagnostic_names=[
+            "temperature_at_screen_level",
+            "wind_speed_at_10m",
+        ],
+        cf_names=["air_temperature", "wind_speed"],
+        forecast_periods="6",
+        cycletime="20170103T0000Z",
+        training_length=2,
+        unique_site_id_keys=["wmo_id"],
+    )
+
+    read_calls = []
+    original_read_parquet = pd.read_parquet
+
+    def read_parquet_spy(path, *args, **kwargs):
+        read_calls.append((path, kwargs.copy()))
+        return original_read_parquet(path, *args, **kwargs)
+
+    monkeypatch.setattr(pd, "read_parquet", read_parquet_spy)
+    plugin([forecast_path, truth_path])
+
+    forecast_calls = [kwargs for path, kwargs in read_calls if path == forecast_path]
+    truth_calls = [kwargs for path, kwargs in read_calls if path == truth_path]
+
+    assert len(forecast_calls) == 2
+    assert len(truth_calls) == 1
+    assert forecast_calls[0]["columns"] == [
+        "wmo_id",
+        "forecast_reference_time",
+        "forecast_period",
+        "percentile",
+        "forecast",
+        "time",
+        "altitude",
+    ]
+    assert forecast_calls[1]["columns"] == [
+        "wmo_id",
+        "forecast_reference_time",
+        "forecast_period",
+        "percentile",
+        "forecast",
+    ]
+    assert truth_calls[0]["columns"] == ["wmo_id", "time", "ob_value"]
+
+    for filters, diagnostic, experiment in zip(
+        (call["filters"] for call in forecast_calls),
+        ("temperature_at_screen_level", "wind_speed_at_10m"),
+        ("latestblend", "recentblend"),
+    ):
+        predicates = filters[0]
+        assert predicates[0] == ("diagnostic", "==", diagnostic)
+        assert predicates[1][0:2] == ("blend_time", "in")
+        assert predicates[2] == ("forecast_period", "in", [6 * 3600])
+        assert predicates[3] == ("experiment", "==", experiment)
+    assert truth_calls[0]["filters"] == [
+        [("diagnostic", "==", "temperature_at_screen_level")]
+    ]
+
+
 def test_load_for_qrf_ignores_initial_deterministic_file_for_schema_detection(
     tmp_path,
 ):
@@ -756,12 +848,13 @@ def test_load_for_qrf_ignores_initial_deterministic_file_for_schema_detection(
         engine="pyarrow",
     )
 
+    feature_config = {
+        "air_temperature": ["mean", "std", "altitude"],
+        "wind_speed": ["mean", "std"],
+    }
     plugin = LoadForTrainQRF(
         experiments=["latestblend", "recentblend"],
-        feature_config={
-            "air_temperature": ["mean", "std", "altitude"],
-            "wind_speed": ["mean", "std"],
-        },
+        feature_config=feature_config,
         parquet_diagnostic_names=[
             "temperature_at_screen_level",
             "wind_speed_at_10m",
@@ -780,9 +873,10 @@ def test_load_for_qrf_ignores_initial_deterministic_file_for_schema_detection(
         ["air_temperature", "wind_speed"],
         "percentile",
         ["wmo_id"],
+        feature_config,
     )
     expected_truth_df = amend_expected_truth_df(
-        expected_truth_df, "temperature_at_screen_level"
+        expected_truth_df, "temperature_at_screen_level", ["wmo_id"]
     )
 
     forecast_df, truth_df, _ = plugin([forecast_path, truth_path])
@@ -821,12 +915,13 @@ def test_load_for_qrf_with_mixed_whitespace_padding_in_forecast_inputs(tmp_path)
         forecast_path / "forecast.parquet", index=False, engine="pyarrow"
     )
 
+    feature_config = {
+        "air_temperature": ["mean", "std", "altitude"],
+        "wind_speed": ["mean", "std"],
+    }
     plugin = LoadForTrainQRF(
         experiments=["latestblend", "recentblend"],
-        feature_config={
-            "air_temperature": ["mean", "std", "altitude"],
-            "wind_speed": ["mean", "std"],
-        },
+        feature_config=feature_config,
         parquet_diagnostic_names=["temperature_at_screen_level", "wind_speed_at_10m"],
         cf_names=["air_temperature", "wind_speed"],
         forecast_periods="6:18:6",
@@ -844,9 +939,10 @@ def test_load_for_qrf_with_mixed_whitespace_padding_in_forecast_inputs(tmp_path)
         ["air_temperature", "wind_speed"],
         "percentile",
         ["wmo_id"],
+        feature_config,
     )
     expected_truth_df = amend_expected_truth_df(
-        expected_truth_df, "temperature_at_screen_level"
+        expected_truth_df, "temperature_at_screen_level", ["wmo_id"]
     )
     pd.testing.assert_frame_equal(
         forecast_df,
