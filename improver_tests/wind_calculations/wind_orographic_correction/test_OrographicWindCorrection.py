@@ -6,6 +6,7 @@
 
 import numpy as np
 import pytest
+from scipy.interpolate import PchipInterpolator
 from scipy.special import kv
 
 import improver.wind_calculations.wind_orographic_correction as wind_orographic_correction
@@ -1119,9 +1120,195 @@ def test_calculate_speed_up_factor_clips_fractional_perturbation(monkeypatch):
     )
 
     np.testing.assert_allclose(result[:, :, 0], np.full((2, 2), 2.0, dtype=float))
-    np.testing.assert_allclose(result[:, :, 1], np.full((2, 2), 1.0, dtype=float))
-    assert np.all(result >= 1.0)
+    np.testing.assert_allclose(result[:, :, 1], np.zeros((2, 2), dtype=float))
+    assert np.all(result >= 0.0)
     assert np.all(result <= 2.0)
+
+
+def test_calculate_speed_up_factor_slows_flow_for_lower_true_terrain():
+    """Terrain lower than the model gives a factor below 1."""
+    inputs = _make_speed_up_inputs()
+    kwargs = {
+        "characteristic_wavenumber": inputs["characteristic_wavenumber"],
+        "target_heights": inputs["target_heights"],
+        "target_wind_speeds": inputs["target_wind_speeds"],
+        "reference_wind_speed": inputs["reference_wind_speed"],
+        "roughness_length": inputs["roughness_length"],
+    }
+    shape = inputs["characteristic_wavenumber"].shape
+    above = _make_plugin()._calculate_speed_up_factor(
+        unresolved_orography_height=np.full(shape, 20.0), **kwargs
+    )
+    below = _make_plugin()._calculate_speed_up_factor(
+        unresolved_orography_height=np.full(shape, -20.0), **kwargs
+    )
+    assert np.all(above > 1.0)
+    assert np.all(below < 1.0)
+    np.testing.assert_allclose(above - 1.0, 1.0 - below)
+
+
+def test_select_donor_indices_picks_closest_model_orography():
+    """The donor is the candidate with model orography closest to the target."""
+    model = np.array(
+        [[0.0, 0.0, 0.0], [50.0, 10.0, 90.0], [0.0, 30.0, 0.0]], dtype=float
+    )
+    unsmoothed = np.full((3, 3), 10.0)
+    unsmoothed[1, 1] = 85.0
+    unsmoothed[0, 0] = 5.0
+    y, x = wind_orographic_correction.OrographicWindCorrection._select_donor_indices(
+        unsmoothed, model
+    )
+    # Centre (10) is far from 85; the eastern neighbour (90) is closest.
+    assert (y[1, 1], x[1, 1]) == (1, 2)
+    # Equidistant candidates resolve to the grid point itself.
+    assert (y[0, 0], x[0, 0]) == (0, 0)
+
+
+@pytest.mark.parametrize("edge", [(0, 1), (2, 1), (1, 0), (1, 2)])
+def test_select_donor_indices_does_not_wrap_at_grid_edges(edge):
+    """An exact match across the opposite edge must not become the donor."""
+    model = np.full((3, 3), 100.0)
+    opposite = (2 - edge[0], 2 - edge[1])
+    model[opposite] = 0.0
+    unsmoothed = np.full((3, 3), 100.0)
+    unsmoothed[edge] = 0.0
+    y, x = wind_orographic_correction.OrographicWindCorrection._select_donor_indices(
+        unsmoothed, model
+    )
+    assert (y[edge], x[edge]) == edge
+
+
+def test_select_donor_indices_ignores_masked_candidates():
+    """A masked exact match loses to a valid neighbour."""
+    model = np.ma.masked_array(
+        [[0.0, 100.0], [100.0, 0.0]], mask=[[False, True], [False, False]]
+    )
+    unsmoothed = np.array([[100.0, 100.0], [100.0, 100.0]])
+    y, x = wind_orographic_correction.OrographicWindCorrection._select_donor_indices(
+        unsmoothed, model
+    )
+    assert (y[0, 0], x[0, 0]) == (1, 0)
+    assert (y[0, 1], x[0, 1]) != (0, 1)
+
+
+def test_select_donor_indices_excludes_diagonals():
+    """A diagonal exact match loses to a closer cardinal neighbour."""
+    model = np.full((3, 3), 100.0)
+    model[0, 0] = 0.0
+    model[1, 2] = 10.0
+    y, x = wind_orographic_correction.OrographicWindCorrection._select_donor_indices(
+        np.zeros((3, 3)), model
+    )
+    assert (y[1, 1], x[1, 1]) == (1, 2)
+
+
+def test_select_donor_indices_retains_native_point_without_valid_candidates():
+    """All-invalid candidates leave each point at its native indices."""
+    y, x = wind_orographic_correction.OrographicWindCorrection._select_donor_indices(
+        np.zeros((3, 3)), np.ma.masked_all((3, 3))
+    )
+    expected_y, expected_x = np.indices((3, 3))
+    np.testing.assert_array_equal(y, expected_y)
+    np.testing.assert_array_equal(x, expected_x)
+
+
+@pytest.mark.parametrize(
+    "height, donor, native, expected",
+    [
+        pytest.param(10.0, 0.1, 0.1, 1.0, id="equal-roughness"),
+        pytest.param(300.0, 0.5, 0.05, 1.0, id="normalisation-height"),
+        pytest.param(500.0, 0.5, 0.05, 1.0, id="above-normalisation-height"),
+        pytest.param(10.0, np.nan, 0.1, 1.0, id="invalid-donor"),
+        pytest.param(10.0, 0.1, np.nan, 1.0, id="invalid-native"),
+        pytest.param(10.0, np.ma.masked_all(1), 0.1, 1.0, id="masked-donor"),
+        pytest.param(10.0, 0.1, np.ma.masked_all(1), 1.0, id="masked-native"),
+    ],
+)
+def test_calculate_roughness_shear_ratio_is_neutral(height, donor, native, expected):
+    """Equal roughness, high levels and invalid roughness leave winds unchanged."""
+    ratio = wind_orographic_correction.OrographicWindCorrection._calculate_roughness_shear_ratio
+    np.testing.assert_allclose(ratio(np.array([height]), donor, native), expected)
+
+
+@pytest.mark.parametrize("donor, native", [(0.5, 0.05), (0.05, 0.5)])
+def test_calculate_roughness_shear_ratio_transfers_profile_shape(donor, native):
+    """Rougher donors reduce low-level winds; smoother donors increase them."""
+    heights = np.array([10.0, 50.0])[:, np.newaxis]
+    ratio = wind_orographic_correction.OrographicWindCorrection._calculate_roughness_shear_ratio
+    result = ratio(heights, np.array([donor]), np.array([native]))
+    expected = (np.log1p(heights / donor) / np.log1p(300 / donor)) / (
+        np.log1p(heights / native) / np.log1p(300 / native)
+    )
+    np.testing.assert_allclose(result, expected)
+    if donor > native:
+        assert np.all(result < 1.0)
+    else:
+        assert np.all(result > 1.0)
+
+
+def test_process_matching_donor_terrain_removes_hill_response():
+    """Matching donor terrain gives no hill response with equal wind profiles."""
+    heights = np.array([10.0, 50.0, 100.0, 200.0, 300.0, 400.0])
+    values = np.array([2.0, 3.0, 3.6, 4.2, 4.6, 4.8])
+    wind = _make_wind_profile_cube(heights, values, shape=(3, 3))
+    high_res, model, stddev, silhouette = _make_ancillary_cubes(
+        shape=(3, 3), high_res_orog_value=100.0, model_orog_value=100.0
+    )
+    high_res.data[1, 1] = 160.0
+    model.data[1, 2] = 160.0
+    plugin = wind_orographic_correction.OrographicWindCorrection(
+        high_res, model, stddev, silhouette
+    )
+    result = plugin.process(wind, target_height_levels=[59.0])
+    neutral = _make_plugin(
+        shape=(3, 3), high_res_orog_value=100.0, model_orog_value=100.0
+    ).process(wind, target_height_levels=[59.0])
+    # Donor orography matches the true terrain, so no correction is applied.
+    np.testing.assert_allclose(result.data[1, 1], neutral.data[1, 1], rtol=1e-5)
+
+
+def test_process_transfers_donor_properties_but_retains_native_wind(monkeypatch):
+    """Donor terrain and shear modify native target and reference winds."""
+    heights = np.array([10.0, 50.0, 100.0, 200.0, 300.0, 400.0])
+    values = np.array([2.0, 3.0, 3.6, 4.2, 4.6, 4.8], dtype=np.float32)
+    wind = _make_wind_profile_cube(heights, values, shape=(3, 3))
+    wind.data[:, 1, 2] *= 3.0
+    high_res, model, stddev, silhouette = _make_ancillary_cubes(shape=(3, 3))
+    high_res.data[1, 1] = 155.0
+    model.data[1, 2] = 160.0
+    silhouette.data[1, 1] = 0.01
+    silhouette.data[1, 2] = 0.05
+    plugin = wind_orographic_correction.OrographicWindCorrection(
+        high_res, model, stddev, silhouette
+    )
+    roughness = np.full((3, 3), 0.05)
+    roughness[1, 2] = 0.5
+    monkeypatch.setattr(plugin, "_fit_log_wind_profile", lambda _: roughness)
+    captured = {}
+
+    def capture_response(k, unresolved, targets, winds, reference, z0):
+        captured.update(k=k, unresolved=unresolved, reference=reference, z0=z0)
+        return np.full_like(winds, 1.25)
+
+    monkeypatch.setattr(plugin, "_calculate_speed_up_factor", capture_response)
+    donor_k = plugin._calculate_characteristic_wavenumber(stddev, silhouette).data[1, 2]
+    result = plugin.process(wind, target_height_levels=[59.0])
+    spline = PchipInterpolator(heights, values)
+
+    def shear(height):
+        return (np.log1p(height / 0.5) / np.log1p(300 / 0.5)) / (
+            np.log1p(height / 0.05) / np.log1p(300 / 0.05)
+        )
+
+    np.testing.assert_allclose(captured["k"][1, 1], donor_k)
+    np.testing.assert_allclose(captured["unresolved"][1, 1], -5.0)
+    np.testing.assert_allclose(captured["z0"][1, 1], 0.5)
+    reference_height = 1.0 / donor_k
+    np.testing.assert_allclose(
+        captured["reference"][1, 1],
+        spline(reference_height) * shear(min(reference_height, 300.0)),
+    )
+    np.testing.assert_allclose(result.data[1, 1], spline(59.0) * shear(59.0) * 1.25)
 
 
 def test_calculate_speed_up_factor_applies_vertical_decay(monkeypatch):
