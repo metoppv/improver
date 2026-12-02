@@ -404,7 +404,7 @@ class LoadForTrainQRF(PostProcessingPlugin):
             cube_inputs = iris.cube.CubeList()
         required_columns = {
             *self.features.diagnostic_names,
-            *self.features.static_features,
+            *self.features.ancillaries,
         }
         missing_features = (
             required_columns
@@ -509,7 +509,7 @@ class PrepareAndTrainQRF(PostProcessingPlugin):
         if cube_inputs is None or len(cube_inputs) == 0:
             return forecast_df
 
-        for feature_name in self.features.static_features:
+        for feature_name in self.features.ancillaries:
             constr = iris.Constraint(name=feature_name)
             # Static features can be provided either as a cube or as a column
             # in the forecast DataFrame.

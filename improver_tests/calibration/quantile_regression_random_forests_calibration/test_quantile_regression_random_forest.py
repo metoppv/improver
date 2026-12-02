@@ -27,8 +27,10 @@ from improver.calibration.load_and_train_quantile_regression_random_forest impor
 )
 from improver.calibration.quantile_regression_random_forest import (
     ApplyQuantileRegressionRandomForests,
+    EnsembleDiagnostic,
     Percentile,
     QRFFeatures,
+    SimpleAggregation,
     TrainQuantileRegressionRandomForests,
     _check_valid_transformation,
     apply_transformation,
@@ -92,7 +94,7 @@ def test_plugin_stores_features(plugin_class, argument_name, kwargs):
     assert not hasattr(plugin, "feature_config")
 
 
-def test_diagnostic_names_excludes_static_and_time_location_only_variables():
+def test_diagnostic_names_excludes_time_location_only_variables():
     features = QRFFeatures.from_dict(
         {
             "air_temperature": ["mean", "static"],
@@ -100,7 +102,61 @@ def test_diagnostic_names_excludes_static_and_time_location_only_variables():
             "unused_diagnostic": ["latitude", "hour_of_day"],
         }
     )
-    assert features.diagnostic_names == ("air_temperature",)
+    assert features.diagnostic_names == ("air_temperature", "distance_to_water")
+
+
+def test_legacy_static_populates_both_unaggregated_categories():
+    features = QRFFeatures.from_dict(
+        {
+            "wind_from_direction": ["static"],
+            "air_temperature": ["mean"],
+            "distance_to_water": ["static"],
+        }
+    )
+    assert features.ancillaries == (
+        "wind_from_direction",
+        "distance_to_water",
+    )
+    assert features.deterministic_diagnostics == features.ancillaries
+    assert features.ensemble_diagnostics == (
+        EnsembleDiagnostic("air_temperature", (SimpleAggregation.MEAN,)),
+    )
+    assert features.feature_column_names == [
+        "wind_from_direction",
+        "air_temperature_mean",
+        "distance_to_water",
+    ]
+
+
+def test_distinct_ancillary_and_deterministic_features():
+    features = QRFFeatures(
+        ancillaries=("distance_to_water",),
+        deterministic_diagnostics=("wind_from_direction",),
+        ensemble_diagnostics=(
+            EnsembleDiagnostic("air_temperature", (SimpleAggregation.MEAN,)),
+        ),
+    )
+    df = pd.DataFrame(
+        {
+            "forecast_reference_time": pd.Timestamp("2017-01-01"),
+            "forecast_period": 3600,
+            "wmo_id": ["00001", "00001"],
+            "realization": [0, 1],
+            "air_temperature": [280.0, 282.0],
+            "wind_from_direction": [90.0, 90.0],
+            "distance_to_water": [2.0, 2.0],
+        }
+    )
+    prepared, columns = prep_features_from_config(df, features)
+    result = sanitise_forecast_dataframe(prepared, features)
+    assert columns == [
+        "air_temperature_mean",
+        "distance_to_water",
+        "wind_from_direction",
+    ]
+    np.testing.assert_array_equal(result[columns].values, [[281.0, 2.0, 90.0]])
+    assert "air_temperature" not in result.columns
+    assert "realization" not in result.columns
 
 
 @pytest.mark.parametrize("value", [-1, 101, np.nan, -np.inf, np.inf])

@@ -158,7 +158,7 @@ class PrepareAndApplyQRF(PostProcessingPlugin):
 
         required_cube_names = {
             *self.features.diagnostic_names,
-            *self.features.static_features,
+            *self.features.ancillaries,
         }
         if len(cube_inputs) < len(required_cube_names):
             msg = (

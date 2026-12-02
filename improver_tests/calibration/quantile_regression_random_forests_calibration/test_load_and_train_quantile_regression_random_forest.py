@@ -426,7 +426,9 @@ def _create_ancil_file(tmp_path, site_ids):
     return output_path, cube
 
 
-@pytest.mark.parametrize("cube_source", ["matching", "unrelated", "empty", "none"])
+@pytest.mark.parametrize(
+    "cube_source", ["matching", "unrelated", "deterministic", "empty", "none"]
+)
 def test_add_static_features_uses_parsed_features(tmp_path, cube_source):
     plugin = PrepareAndTrainQRF(
         feature_config={
@@ -436,16 +438,22 @@ def test_add_static_features_uses_parsed_features(tmp_path, cube_source):
         },
         target_cf_name="air_temperature",
     )
+    plugin.features = QRFFeatures(
+        ancillaries=("distance_to_water",),
+        deterministic_diagnostics=("wind_from_direction",),
+    )
     forecast_df = pd.DataFrame(
         {"wmo_id": SITE_ID, "wind_from_direction": np.full(len(SITE_ID), 90.0)}
     )
     expected = forecast_df.copy()
-    if cube_source in ["matching", "unrelated"]:
+    if cube_source in ["matching", "unrelated", "deterministic"]:
         _, cube = _create_ancil_file(tmp_path, SITE_ID)
         if cube_source == "matching":
             expected["distance_to_water"] = cube.data
-        else:
+        elif cube_source == "unrelated":
             cube.rename("air_temperature")
+        else:
+            cube.rename("wind_from_direction")
         cubes = iris.cube.CubeList([cube])
     else:
         cubes = None if cube_source == "none" else iris.cube.CubeList()

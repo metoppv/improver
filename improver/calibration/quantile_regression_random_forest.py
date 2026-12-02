@@ -35,6 +35,7 @@ class SimpleAggregation(StrEnum):
     MIN = "min"
     MAX = "max"
 
+    # All aggregations provide the same apply interface, but only MembersAbove / MembersBelow use additinoal kwargs (threshold_transform)
     def apply(self, grouped, **_) -> pd.Series:
         result = grouped.transform(self.value)
         # The std of identical values is NaN, which is treated as zero.
@@ -54,6 +55,7 @@ class Percentile:
     def __str__(self) -> str:
         return f"percentile_{self.percentile:g}"
 
+    # All aggregations provide the same apply interface, but only MembersAbove / MembersBelow use additinoal kwargs (threshold_transform)
     def apply(self, grouped, **_) -> pd.Series:
         dtype = grouped.obj.dtype
         return grouped.transform(lambda x: x.quantile(self.percentile / 100)).astype(
@@ -73,6 +75,7 @@ class MembersBelow:
     def _count(self, x: pd.Series, threshold: float) -> int:
         return (x < threshold).sum()
 
+    # All aggregations provide the same apply interface, but only MembersAbove / MembersBelow use additinoal kwargs (threshold_transform)
     def apply(self, grouped, threshold_transform: Callable = float) -> pd.Series:
         """threshold_transform converts the threshold into the data's space."""
         threshold = threshold_transform(self.threshold)
@@ -81,14 +84,23 @@ class MembersBelow:
 
 
 @dataclass(frozen=True)
-class MembersAbove(MembersBelow):
+class MembersAbove:
     """Count of members above the threshold."""
+
+    threshold: float
 
     def __str__(self) -> str:
         return f"members_above_{self.threshold:g}"
 
     def _count(self, x: pd.Series, threshold: float) -> int:
         return (x > threshold).sum()
+
+    # All aggregations provide the same apply interface, but only MembersAbove / MembersBelow use additinoal kwargs (threshold_transform)
+    def apply(self, grouped, threshold_transform: Callable = float) -> pd.Series:
+        """threshold_transform converts the threshold into the data's space."""
+        threshold = threshold_transform(self.threshold)
+        dtype = grouped.obj.dtype
+        return grouped.transform(lambda x: self._count(x, threshold)).astype(dtype)
 
 
 Aggregation = SimpleAggregation | Percentile | MembersBelow | MembersAbove
@@ -133,7 +145,7 @@ class LocationFeature(StrEnum):
 
 
 @dataclass(frozen=True)
-class DiagnosticFeatures:
+class EnsembleDiagnostic:
     """A forecast diagnostic and the aggregations computed from it, in
     configuration order (which sets the model's feature column order)."""
 
@@ -152,17 +164,19 @@ class QRFFeatures:
     Build from a feature configuration dictionary using ``from_dict``.
 
     Attributes:
-        static_features: Variables used directly as columns, e.g. ancillaries.
-        diagnostics: Diagnostics, each with its aggregations.
+        ancillaries: Features supplied by ancillary cubes, used without aggregation.
+        deterministic_diagnostics: Forecast diagnostics used without aggregation.
+        ensemble_diagnostics: Ensemble diagnostics, each with its aggregations.
         time_features: Features computed from the validity time.
         location_features: Any of altitude, latitude and longitude.
         column_order: Feature column names in the order they were configured,
             which sets the model's column order. If not provided, the order is
-            diagnostics, location, time, static.
+            diagnostics, location, time, ancillaries, deterministic diagnostics.
     """
 
-    static_features: tuple[str, ...] = ()
-    diagnostics: tuple[DiagnosticFeatures, ...] = ()
+    ancillaries: tuple[str, ...] = ()
+    deterministic_diagnostics: tuple[str, ...] = ()
+    ensemble_diagnostics: tuple[EnsembleDiagnostic, ...] = ()
     time_features: tuple[TimeFeature, ...] = ()
     location_features: tuple[LocationFeature, ...] = ()
     column_order: tuple[str, ...] = ()
@@ -170,7 +184,11 @@ class QRFFeatures:
     @classmethod
     def from_dict(cls, config: dict[str, list[str]]) -> "QRFFeatures":
         """Build from {variable: [feature, ...]}. Time and location features may
-        be listed under any variable. Duplicates are dropped, keeping order."""
+        be listed under any variable. Duplicates are dropped, keeping order.
+
+        The legacy "static" keyword does not distinguish ancillary fields from
+        deterministic diagnostics, so these entries populate both categories.
+        """
         static, diagnostics, time, location, order = [], [], [], [], []
         for variable, features in config.items():
             aggregations = []
@@ -190,13 +208,14 @@ class QRFFeatures:
                     order.append(f"{variable}_{aggregation}")
             if aggregations:
                 aggregations = tuple(dict.fromkeys(aggregations))
-                diagnostics.append(DiagnosticFeatures(variable, aggregations))
+                diagnostics.append(EnsembleDiagnostic(variable, aggregations))
         return cls(
-            tuple(dict.fromkeys(static)),
-            tuple(diagnostics),
-            tuple(dict.fromkeys(time)),
-            tuple(dict.fromkeys(location)),
-            tuple(dict.fromkeys(order)),
+            ancillaries=tuple(dict.fromkeys(static)),
+            deterministic_diagnostics=tuple(dict.fromkeys(static)),
+            ensemble_diagnostics=tuple(diagnostics),
+            time_features=tuple(dict.fromkeys(time)),
+            location_features=tuple(dict.fromkeys(location)),
+            column_order=tuple(dict.fromkeys(order)),
         )
 
     @classmethod
@@ -205,22 +224,41 @@ class QRFFeatures:
             return cls.from_dict(json.load(file))
 
     @property
+    def ensemble_diagnostic_names(self) -> tuple[str, ...]:
+        """Names of ensemble diagnostics whose values are used for aggregation."""
+        return tuple(d.name for d in self.ensemble_diagnostics)
+
+    @property
+    def deterministic_diagnostic_names(self) -> tuple[str, ...]:
+        """Names of deterministic diagnostics."""
+        return tuple(self.deterministic_diagnostics)
+
+    @property
     def diagnostic_names(self) -> tuple[str, ...]:
-        """Names of diagnostics whose values are used for aggregation."""
-        return tuple(d.name for d in self.diagnostics)
+        """Names of all diagnostics."""
+        return tuple(
+            dict.fromkeys(
+                (*self.ensemble_diagnostic_names, *self.deterministic_diagnostic_names)
+            )
+        )
 
     @property
     def feature_column_names(self) -> list[str]:
         """Feature columns, in the configured order when built by from_dict."""
         if self.column_order:
             return list(self.column_order)
-        names = [n for d in self.diagnostics for n in d.column_names]
-        return [
-            *names,
-            *map(str, self.location_features),
-            *map(str, self.time_features),
-            *self.static_features,
-        ]
+        names = [n for d in self.ensemble_diagnostics for n in d.column_names]
+        return list(
+            dict.fromkeys(
+                [
+                    *names,
+                    *map(str, self.location_features),
+                    *map(str, self.time_features),
+                    *self.ancillaries,
+                    *self.deterministic_diagnostics,
+                ]
+            )
+        )
 
 
 def quantile_forest_package_available():
@@ -365,7 +403,7 @@ def sanitise_forecast_dataframe(
     # and drop the representation column and any features where the original variable
     # is no longer required. This reduces the size of the DataFrame e.g. if there are
     # 3 percentiles initially, the subsetted dataframe will be 1/3 of the size.
-    cols_to_drop = {representation_name, *features.diagnostic_names}
+    cols_to_drop = {representation_name, *features.ensemble_diagnostic_names}
     keep_cols = [c for c in df.columns if c not in cols_to_drop]
     df = df.loc[df[representation_name] == df[representation_name].iloc[0], keep_cols]
     return df
@@ -432,7 +470,7 @@ def prep_features_from_config(
 
     required_columns = [
         *features.diagnostic_names,
-        *features.static_features,
+        *features.ancillaries,
         *map(str, features.location_features),
     ]
     for column in required_columns:
@@ -440,10 +478,10 @@ def prep_features_from_config(
             msg = f"Feature '{column}' is not present in the forecast DataFrame."
             raise ValueError(msg)
 
-    if features.diagnostics and "percentile" in df.columns:
+    if features.ensemble_diagnostics and "percentile" in df.columns:
         quantile_check(df)
 
-    for diagnostic in features.diagnostics:
+    for diagnostic in features.ensemble_diagnostics:
         for aggregation in diagnostic.aggregations:
             df = add_aggregation(
                 df,
@@ -717,7 +755,7 @@ class ApplyQuantileRegressionRandomForests(PostProcessingPlugin):
             Calibrated forecast as a numpy array.
 
         """
-        for diagnostic in self.features.diagnostics:
+        for diagnostic in self.features.ensemble_diagnostics:
             # Transform the feature cube data if a transformation is specified.
             if (
                 self.transformation
