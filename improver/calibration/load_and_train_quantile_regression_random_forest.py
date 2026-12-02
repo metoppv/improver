@@ -8,10 +8,13 @@
 import pathlib
 import warnings
 from pathlib import Path
-from typing import Optional, Union
+from typing import TYPE_CHECKING, Optional, Union
 
 import iris
 import pandas as pd
+
+if TYPE_CHECKING:
+    import pyarrow as pa
 
 from improver import PostProcessingPlugin
 from improver.calibration import (
@@ -160,24 +163,44 @@ class LoadForTrainQRF(PostProcessingPlugin):
         forecast_periods = sorted(set(all_periods))
         return [fp * SECONDS_IN_HOUR for fp in forecast_periods]
 
-    # TODO - move to pyarrow
-    def _strip_unique_site_id_whitespace(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Strip whitespace from string-valued unique site ID columns. This is
-        to ensure that additional whitespace doesn't prevent sites from matching
-        between different forecast inputs and between the forecast and truth data
-        (e.g. "03003" vs "03003   ").
+    def _read_and_normalise_parquet(
+        self,
+        path: pathlib.Path | str,
+        columns: list[str],
+        filters: list[list[tuple[str, str, object]]],
+        schema: "pa.Schema",
+    ) -> pd.DataFrame:
+        """Read selected parquet data and normalise string site identifiers.
 
         Args:
-            df: DataFrame containing the forecast or truth data.
+            path: Path to the parquet file or directory.
+            columns: Columns to read from the parquet data.
+            filters: Filters to apply while reading the parquet data.
+            schema: Schema used to normalise the parquet column types.
 
         Returns:
-            DataFrame with whitespace stripped from string-valued unique site ID
-            columns.
+            DataFrame containing the selected, normalised parquet data.
         """
+        import pyarrow as pa
+        import pyarrow.compute as pc
+        import pyarrow.parquet as pq
+
+        table = pq.read_table(path, columns=columns, filters=filters, schema=schema)
+
+        # Strip whitespace from string-valued unique site ID columns. This is
+        # to ensure that additional whitespace doesn't prevent sites from matching
+        # between different forecast inputs and between the forecast and truth data
+        # (e.g. "03003" vs "03003   ").
+
         for key in self.unique_site_id_keys:
-            if key in df.columns and pd.api.types.is_string_dtype(df[key]):
-                df[key] = df[key].str.strip()
-        return df
+            field_index = table.schema.get_field_index(key)
+            if field_index < 0:
+                continue
+            field = table.schema.field(field_index)
+            if pa.types.is_string(field.type) or pa.types.is_large_string(field.type):
+                trimmed = pc.utf8_trim_whitespace(table.column(field_index))
+                table = table.set_column(field_index, field.name, trimmed)
+        return table.to_pandas()
 
     def _forecast_merge_columns(self, representation: Optional[str]) -> list[str]:
         columns = [
@@ -253,7 +276,6 @@ class LoadForTrainQRF(PostProcessingPlugin):
         representation = "percentile" if "percentile" in schema.names else "realization"
 
         forecast_df = None
-        # TODO - read_and_normalise_parquet
         for parquet_diagnostic_name, cf_name, experiment in zip(
             self.parquet_diagnostic_names, self.cf_names, self.experiments
         ):
@@ -270,13 +292,11 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 representation=representation, is_first_file=forecast_df is None
             )
 
-            # TODO look at parallelisation options for pyarrow reading - currently seems to parallelise
-            df = pd.read_parquet(
+            df = self._read_and_normalise_parquet(
                 forecast_table_path,
                 filters=filters,
                 schema=schema,
                 columns=columns_to_load,
-                engine="pyarrow",
             )
 
             if df.empty:
@@ -288,12 +308,9 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 )
                 raise ValueError(msg)
 
-            # Single shared strip call for every forecast dataframe loaded.
-            df = self._strip_unique_site_id_whitespace(df)
-
             df.rename(columns={"forecast": cf_name}, inplace=True)
 
-            # first parquet files - no need to merge anything - assign to forecast_df
+            # first parquet file - no need to merge anything - assign to forecast_df
             if forecast_df is None:
                 forecast_df = df
                 continue
@@ -316,15 +333,12 @@ class LoadForTrainQRF(PostProcessingPlugin):
 
         # Load truths from parquet file filtering by diagnostic.
         filters = [[("diagnostic", "==", self.parquet_diagnostic_names[0])]]
-        truth_df = pd.read_parquet(
+        truth_df = self._read_and_normalise_parquet(
             truth_table_path,
             filters=filters,
             schema=CalibrationSchemas.truth_schema(),
             columns=self._truth_columns_to_load(),
-            engine="pyarrow",
         )
-
-        truth_df = self._strip_unique_site_id_whitespace(truth_df)
 
         if truth_df.empty:
             msg = (

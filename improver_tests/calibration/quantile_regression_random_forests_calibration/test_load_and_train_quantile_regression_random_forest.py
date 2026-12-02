@@ -750,6 +750,8 @@ def test_load_for_qrf(
 
 def test_load_for_qrf_projects_columns_and_pushes_filters(tmp_path, monkeypatch):
     """Test that parquet reads project required columns and push down filters."""
+    import pyarrow.parquet as pq
+
     forecast_path, _, _ = _create_multi_site_forecast_parquet_file(
         tmp_path, representation="percentile"
     )
@@ -773,13 +775,13 @@ def test_load_for_qrf_projects_columns_and_pushes_filters(tmp_path, monkeypatch)
     )
 
     read_calls = []
-    original_read_parquet = pd.read_parquet
+    original_read_table = pq.read_table
 
-    def read_parquet_spy(path, *args, **kwargs):
+    def read_table_spy(path, *args, **kwargs):
         read_calls.append((path, kwargs.copy()))
-        return original_read_parquet(path, *args, **kwargs)
+        return original_read_table(path, *args, **kwargs)
 
-    monkeypatch.setattr(pd, "read_parquet", read_parquet_spy)
+    monkeypatch.setattr(pq, "read_table", read_table_spy)
     plugin([forecast_path, truth_path])
 
     forecast_calls = [kwargs for path, kwargs in read_calls if path == forecast_path]
@@ -1207,7 +1209,9 @@ def test_unexpected_loading(
         with pytest.raises(ValueError, match="The requested parquet diagnostic"):
             plugin(file_paths)
     elif exception == "no_percentile_realization":
-        with pytest.raises(ValueError, match="The forecast parquet file"):
+        with pytest.raises(
+            ValueError, match="contain neither 'percentile' nor 'realization' fields"
+        ):
             plugin(file_paths)
     elif exception == "alternative_forecast_period":
         with pytest.raises(ValueError, match="The forecast_periods argument"):
