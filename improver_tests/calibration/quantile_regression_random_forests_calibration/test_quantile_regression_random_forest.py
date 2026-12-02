@@ -6,6 +6,7 @@
 
 import itertools
 from datetime import datetime as dt
+from importlib.metadata import version
 
 import iris
 import joblib
@@ -16,7 +17,6 @@ from iris.cube import Cube
 from iris.pandas import as_data_frame
 from packaging.version import Version
 from pandas.testing import assert_frame_equal
-from quantile_forest import __version__ as quantile_forest_version
 
 from improver.calibration.load_and_apply_quantile_regression_random_forest import (
     PrepareAndApplyQRF,
@@ -42,6 +42,7 @@ from improver.metadata.constants.time_types import DT_FORMAT
 from improver.synthetic_data.set_up_test_cubes import set_up_spot_variable_cube
 
 pytest.importorskip("quantile_forest")
+quantile_forest_version = version("quantile-forest")
 
 ALTITUDE = [10.0, 20.0]
 LATITUDE = [50.1, 60.9]
