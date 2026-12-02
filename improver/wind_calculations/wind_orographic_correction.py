@@ -60,6 +60,50 @@ class _TerrainDescriptionMethods:
         unresolved_orography_height_cube.rename("unresolved_orography_height")
         return unresolved_orography_height_cube
 
+    @staticmethod
+    def _select_donor_indices(
+        unsmoothed_orography: np.ndarray,
+        model_orography: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Select the grid point whose terrain best represents each grid point.
+
+        For each grid point, the candidates are the point itself and its north,
+        south, east and west neighbours. The donor is the candidate whose model
+        orography is closest to the unsmoothed orography of the grid point.
+        Ties, and points where no candidate is valid, resolve to the grid point
+        itself. Neighbours beyond the grid edge are not candidates.
+
+        Args:
+            unsmoothed_orography:
+                Unsmoothed orography with shape (y, x), in metres.
+
+            model_orography:
+                Model orography with shape (y, x), in metres.
+
+        Returns:
+            Tuple of integer arrays (y_index, x_index), each of shape (y, x),
+            giving the position of the donor for every grid point.
+        """
+        model = np.ma.filled(np.ma.asarray(model_orography, dtype=float), np.nan)
+        target = np.ma.filled(np.ma.asarray(unsmoothed_orography, dtype=float), np.nan)
+        padded = np.pad(model, 1, constant_values=np.nan)
+        ny, nx = model.shape
+
+        offsets = [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)]
+        differences = np.stack(
+            [
+                np.abs(padded[1 + dy : 1 + dy + ny, 1 + dx : 1 + dx + nx] - target)
+                for dy, dx in offsets
+            ]
+        )
+        differences[np.isnan(differences)] = np.inf
+        best = np.argmin(differences, axis=0)
+
+        y_offset = np.array([dy for dy, _ in offsets])[best]
+        x_offset = np.array([dx for _, dx in offsets])[best]
+        y_index, x_index = np.indices((ny, nx))
+        return y_index + y_offset, x_index + x_offset
+
     def _calculate_reference_height(
         self,
         wavenumber_cube: Cube,
@@ -417,6 +461,60 @@ class _WindProfileMethods:
         )
 
         return np.ma.array(reference_wind_speed, mask=~valid)
+
+    @staticmethod
+    def _calculate_roughness_shear_ratio(
+        heights: np.ndarray,
+        donor_roughness_length: np.ndarray,
+        native_roughness_length: np.ndarray,
+        normalisation_height: float = 300.0,
+    ) -> np.ndarray:
+        """Calculate the factor that swaps a profile's near-surface shear.
+
+        Shear is how quickly wind increases with height above the ground. It is
+        set by the roughness length z0: rougher ground (larger z0) means weaker
+        winds near the surface relative to those aloft.
+
+        R(z, z0) = log(1 + z / z0) / log(1 + normalisation_height / z0)
+
+        is the neutral log-profile wind at height z as a fraction of the wind at
+        ``normalisation_height``. Multiplying winds by R(z, donor z0) /
+        R(z, native z0) gives the profile the donor's shear while keeping the
+        wind at and above ``normalisation_height``. The factor is 1 when the
+        roughness lengths are equal.
+
+        Args:
+            heights:
+                Heights above ground, in metres. Heights above
+                ``normalisation_height`` are treated as ``normalisation_height``.
+                Must be broadcastable against the roughness lengths.
+
+            donor_roughness_length:
+                Roughness length providing the new shear, in metres.
+
+            native_roughness_length:
+                Roughness length of the profile being adjusted, in metres.
+
+            normalisation_height:
+                Height at which both profile shapes equal 1, in metres.
+                Default is 300.0 m.
+
+        Returns:
+            Ratio with the broadcast shape of the inputs. Where either roughness
+            length is invalid the ratio is 1.
+        """
+        heights = np.minimum(np.asarray(heights, dtype=float), normalisation_height)
+        donor = np.ma.filled(donor_roughness_length, np.nan)
+        native = np.ma.filled(native_roughness_length, np.nan)
+
+        def profile_shape(roughness_length):
+            return np.log1p(heights / roughness_length) / np.log1p(
+                normalisation_height / roughness_length
+            )
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ratio = profile_shape(donor) / profile_shape(native)
+        return np.where(np.isfinite(ratio) & (ratio > 0.0), ratio, 1.0)
 
     def _fit_log_wind_profile(
         self,
@@ -910,9 +1008,9 @@ class _TerrainResponseMethods:
 
             corrected wind = background wind * speed-up factor
 
-        Factors above 1 increase wind speed. Negative perturbations are clipped,
-        so this implementation does not apply slow-downs. The perturbations are
-        capped at 2 e.g. a doubling of the background wind speed.
+        Factors above 1 increase wind speed and factors below 1 reduce it. The
+        perturbation is limited to the range -1 to 1, so the factor lies between
+        0 and 2 i.e. at most a doubling of the background wind speed.
 
         Args:
             characteristic_wavenumber:
@@ -959,7 +1057,7 @@ class _TerrainResponseMethods:
         if len(target_heights) == 0:
             raise ValueError("target_heights must not be empty.")
 
-        perturbation_limits = (0.0, 1.0)
+        perturbation_limits = (-1.0, 1.0)
 
         # Convert masked inputs to arrays with NaN at invalid points.
         characteristic_wavenumber = np.ma.filled(
@@ -1080,7 +1178,7 @@ class _TerrainResponseMethods:
         )
 
         # Limit the terrain-induced change so that its magnitude cannot exceed
-        # the background wind speed while retaining the positive-only speed-up.
+        # the background wind speed.
         fractional_perturbation_per_height = np.clip(
             fractional_perturbation_per_height,
             perturbation_limits[0],
@@ -1114,11 +1212,21 @@ class OrographicWindCorrection(
     using a terrain-induced speed-up factor derived from unresolved-orography
     ancillaries.
 
-    The correction cannot reduce wind speed and is capped at a 100% increase
-    (doubling) relative to the uncorrected wind speed at the same target height.
-    The multiplicative speed-up factor is bounded between 1 and 2 inclusive.
+    The correction can increase or reduce wind speed, depending on whether the
+    unsmoothed orography is above or below the model orography. The
+    multiplicative factor is bounded between 0 and 2 inclusive, so the increase
+    is capped at 100% (doubling) of the uncorrected wind speed at the same
+    target height.
+
+    The terrain description (model orography, sub-grid scale and roughness) is
+    taken from a donor grid point: the grid point itself or one of its four
+    cardinal neighbours, whichever has model orography closest to the
+    unsmoothed orography of the grid point. The wind profile is always that of
+    the grid point itself, with its near-surface shear adjusted to the donor's
+    effective roughness length.
 
     At a high level, the process is (for each grid point):
+        - select the donor grid point
         - describe the unresolved terrain
         - describe the wind profile
         - calculate the expected terrain effect
@@ -1220,32 +1328,58 @@ class OrographicWindCorrection(
         ]
         check_grid_match(cubes_to_check)
 
-        # Describe the unresolved terrain.
+        # Select the donor grid point that describes the terrain at each point.
+        donor_y, donor_x = self._select_donor_indices(
+            self.unsmoothed_orog_cube.data,
+            self.model_orog_cube.data,
+        )
+
+        # Describe the unresolved terrain using the donor's terrain properties.
         wavenumber_cube = self._calculate_characteristic_wavenumber(
             self.model_orog_stddev_cube,
             self.model_silhouette_roughness_cube,
         )
+        wavenumber_cube = wavenumber_cube.copy(
+            data=wavenumber_cube.data[donor_y, donor_x]
+        )
+        donor_model_orog_cube = self.model_orog_cube.copy(
+            data=self.model_orog_cube.data[donor_y, donor_x]
+        )
         unresolved_orography_height_cube = self._calculate_unresolved_orography_height(
             self.unsmoothed_orog_cube,
-            self.model_orog_cube,
+            donor_model_orog_cube,
         )
 
-        # Describe the model wind profile.
+        # Describe the model wind profile at the grid point itself.
         spline = self._fit_spline_wind_profile(uncorrected_wind_cube)
         target_wind_speeds = self._get_target_wind_speeds(
             uncorrected_wind_cube,
             spline=spline,
         )
 
-        # Calculate a reference wind speed.
+        # Keep the wind strength of the grid point itself, but reshape how it
+        # increases with height near the ground (its shear) to match the donor's
+        # roughness length. Winds at 300 m and above are unchanged.
+        native_z0 = self._fit_log_wind_profile(uncorrected_wind_cube)
+        z0 = native_z0[donor_y, donor_x]
+        target_heights = self.target_height_levels[:, np.newaxis, np.newaxis]
+        target_wind_speeds = target_wind_speeds * self._calculate_roughness_shear_ratio(
+            target_heights, z0, native_z0
+        )
+
+        # The reference wind is taken at the terrain scale height 1 / k. It
+        # receives the same shear adjustment so that it is consistent with the
+        # adjusted background wind.
         reference_height_cube = self._calculate_reference_height(wavenumber_cube)
         reference_wind_speed = self._evaluate_spline_at_reference_heights(
             spline,
             reference_height_cube,
         )
-
-        # Estimate an effective roughness length.
-        z0 = self._fit_log_wind_profile(uncorrected_wind_cube)
+        reference_wind_speed = reference_wind_speed * (
+            self._calculate_roughness_shear_ratio(
+                np.ma.filled(reference_height_cube.data, np.nan), z0, native_z0
+            )
+        )
 
         # Calculate the terrain effect.
         speed_up_factor = self._calculate_speed_up_factor(
@@ -1371,9 +1505,9 @@ class OrographicWindCorrection(
         Describe the unresolved terrain and model wind profile, calculate the
         expected terrain effect, and apply it as a wind-speed correction.
 
-        The speed-up factor is bounded between 1 and 2 inclusive: corrected
-        winds cannot be weaker than the uncorrected winds at the same target
-        heights, and their increase is capped at 100% (doubling).
+        The speed-up factor is bounded between 0 and 2 inclusive: corrected
+        winds may be weaker or stronger than the uncorrected winds at the same
+        target heights, and any increase is capped at 100% (doubling).
 
         For ensemble input, each realization is corrected independently.
 

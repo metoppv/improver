@@ -1119,9 +1119,160 @@ def test_calculate_speed_up_factor_clips_fractional_perturbation(monkeypatch):
     )
 
     np.testing.assert_allclose(result[:, :, 0], np.full((2, 2), 2.0, dtype=float))
-    np.testing.assert_allclose(result[:, :, 1], np.full((2, 2), 1.0, dtype=float))
-    assert np.all(result >= 1.0)
+    np.testing.assert_allclose(result[:, :, 1], np.zeros((2, 2), dtype=float))
+    assert np.all(result >= 0.0)
     assert np.all(result <= 2.0)
+
+
+def test_lower_terrain_slows_the_wind():
+    """Terrain below the model reduces wind speed without making it negative."""
+    inputs = _make_speed_up_inputs()
+    inputs["unresolved_orography_height"][:] = -20.0
+
+    result = _make_plugin()._calculate_speed_up_factor(**inputs)
+
+    assert np.all(result < 1.0)
+    assert np.all(result > 0.0)
+
+
+@pytest.mark.parametrize(
+    "true_height, expected_column",
+    [
+        pytest.param(145.0, 1, id="neighbour-is-closer"),
+        pytest.param(125.0, 0, id="equally-close-keep-own-point"),
+    ],
+)
+def test_donor_is_the_closest_height_match(true_height, expected_column):
+    """Choose the closest model height; keep the original point if tied."""
+    model = np.array([[100.0, 150.0], [300.0, 300.0]])
+    unsmoothed = np.array([[true_height, 150.0], [300.0, 300.0]])
+
+    y, x = wind_orographic_correction.OrographicWindCorrection._select_donor_indices(
+        unsmoothed, model
+    )
+
+    assert (y[0, 0], x[0, 0]) == (0, expected_column)
+
+
+def test_select_donor_indices_does_not_use_opposite_grid_edge():
+    """Do not select a donor from the opposite edge of the grid."""
+    model = np.full((3, 3), 100.0)
+    model[2, 1] = 0.0
+    unsmoothed = np.full((3, 3), 100.0)
+    unsmoothed[0, 1] = 0.0
+
+    y, x = wind_orographic_correction.OrographicWindCorrection._select_donor_indices(
+        unsmoothed, model
+    )
+
+    assert (y[0, 1], x[0, 1]) == (0, 1)
+
+
+def test_select_donor_indices_ignores_masked_candidates():
+    """Ignore masked model heights when choosing a donor."""
+    model = np.ma.masked_array(
+        [[0.0, 100.0], [100.0, 0.0]], mask=[[False, True], [False, False]]
+    )
+    unsmoothed = np.array([[100.0, 100.0], [100.0, 100.0]])
+    y, x = wind_orographic_correction.OrographicWindCorrection._select_donor_indices(
+        unsmoothed, model
+    )
+    assert (y[0, 0], x[0, 0]) == (1, 0)
+
+
+def test_select_donor_indices_retains_native_point_without_valid_candidates():
+    """Keep the original point when no donor has a valid model height."""
+    y, x = wind_orographic_correction.OrographicWindCorrection._select_donor_indices(
+        np.zeros((3, 3)), np.ma.masked_all((3, 3))
+    )
+    expected_y, expected_x = np.indices((3, 3))
+    np.testing.assert_array_equal(y, expected_y)
+    np.testing.assert_array_equal(x, expected_x)
+
+
+def test_shear_ratio_is_one_for_equal_roughness():
+    """Equal roughness leaves wind speeds unchanged."""
+    result = _make_plugin()._calculate_roughness_shear_ratio(
+        np.array([10.0, 100.0, 300.0]), 0.1, 0.1
+    )
+    np.testing.assert_allclose(result, 1.0)
+
+
+@pytest.mark.parametrize("height", [300.0, 500.0])
+def test_shear_ratio_is_one_at_and_above_300m(height):
+    """Shear adjustment leaves winds at and above 300 m unchanged."""
+    result = _make_plugin()._calculate_roughness_shear_ratio(
+        np.array([height]), donor_roughness_length=0.5, native_roughness_length=0.05
+    )
+    np.testing.assert_allclose(result, 1.0)
+
+
+@pytest.mark.parametrize(
+    "donor_roughness, own_roughness",
+    [
+        (np.nan, 0.1),
+        (0.1, np.nan),
+        (np.ma.masked_all(1), 0.1),
+        (0.1, np.ma.masked_all(1)),
+    ],
+)
+def test_missing_roughness_leaves_wind_unchanged(donor_roughness, own_roughness):
+    """Leave winds unchanged if either roughness estimate is missing."""
+    result = _make_plugin()._calculate_roughness_shear_ratio(
+        np.array([10.0]), donor_roughness, own_roughness
+    )
+
+    np.testing.assert_allclose(result, 1.0)
+
+
+@pytest.mark.parametrize(
+    "donor_roughness, own_roughness, expected_multiplier",
+    [
+        pytest.param(0.5, 0.05, 0.78053308, id="rougher-donor-slows-wind"),
+        pytest.param(0.05, 0.5, 1.28117568, id="smoother-donor-speeds-wind"),
+    ],
+)
+def test_shear_adjustment_at_10m(donor_roughness, own_roughness, expected_multiplier):
+    """Check the 10 m adjustment against the expected log-profile ratio."""
+    result = _make_plugin()._calculate_roughness_shear_ratio(
+        np.array([10.0]), donor_roughness, own_roughness
+    )
+
+    np.testing.assert_allclose(result, expected_multiplier)
+
+
+def test_matching_donor_height_leaves_wind_unchanged():
+    """No correction is needed when donor height matches and roughness is equal."""
+    plugin = _make_plugin(high_res_orog_value=100.0, model_orog_value=100.0)
+    plugin.unsmoothed_orog_cube.data[0, 0] = 150.0
+    plugin.model_orog_cube.data[0, 1] = 150.0
+    wind = _make_wind_profile_cube(
+        heights=np.array([10.0, 50.0, 300.0]),
+        values_at_heights=np.array([2.0, 3.0, 5.0]),
+    )
+
+    result = plugin.process(wind, target_height_levels=[50.0])
+
+    np.testing.assert_allclose(result.data[0, 0], 3.0)
+
+
+def test_rougher_donor_reduces_10m_wind_but_preserves_300m_wind(monkeypatch):
+    """A rougher donor reduces low-level wind but leaves the 300 m wind unchanged."""
+    plugin = _make_plugin(high_res_orog_value=100.0, model_orog_value=100.0)
+    plugin.unsmoothed_orog_cube.data[0, 0] = 150.0
+    plugin.model_orog_cube.data[0, 1] = 150.0
+    wind = _make_wind_profile_cube(
+        heights=np.array([10.0, 100.0, 300.0]),
+        values_at_heights=np.array([4.0, 7.0, 10.0]),
+    )
+    wind.data[:, 0, 1] *= 2.0
+    # Fix fitted roughness to isolate shear transfer from the fitting algorithm.
+    roughness = np.array([[0.1, 1.0], [0.1, 0.1]])
+    monkeypatch.setattr(plugin, "_fit_log_wind_profile", lambda _: roughness)
+
+    result = plugin.process(wind, target_height_levels=[10.0, 300.0])
+
+    np.testing.assert_allclose(result.data[:, 0, 0], [2.91571113, 10.0])
 
 
 def test_calculate_speed_up_factor_applies_vertical_decay(monkeypatch):
