@@ -6,6 +6,7 @@
 
 import itertools
 from datetime import datetime as dt
+from importlib.metadata import version
 
 import iris
 import joblib
@@ -14,14 +15,25 @@ import pandas as pd
 import pytest
 from iris.cube import Cube
 from iris.pandas import as_data_frame
+from packaging.version import Version
 from pandas.testing import assert_frame_equal
 
+from improver.calibration.load_and_apply_quantile_regression_random_forest import (
+    PrepareAndApplyQRF,
+)
+from improver.calibration.load_and_train_quantile_regression_random_forest import (
+    LoadForTrainQRF,
+    PrepareAndTrainQRF,
+)
 from improver.calibration.quantile_regression_random_forest import (
     ApplyQuantileRegressionRandomForests,
+    EnsembleDiagnostic,
+    Percentile,
+    QRFFeatures,
+    SimpleAggregation,
     TrainQuantileRegressionRandomForests,
     _check_valid_transformation,
     apply_transformation,
-    prep_feature,
     prep_features_from_config,
     quantile_forest_package_available,
     sanitise_forecast_dataframe,
@@ -30,6 +42,7 @@ from improver.metadata.constants.time_types import DT_FORMAT
 from improver.synthetic_data.set_up_test_cubes import set_up_spot_variable_cube
 
 pytest.importorskip("quantile_forest")
+quantile_forest_version = version("quantile-forest")
 
 ALTITUDE = [10.0, 20.0]
 LATITUDE = [50.1, 60.9]
@@ -37,6 +50,125 @@ LONGITUDE = [0.1, 10.9]
 WMO_ID = ["00001", "00002"]
 
 iris.FUTURE.pandas_ndim = True
+
+
+@pytest.mark.parametrize(
+    "plugin_class, argument_name, kwargs",
+    [
+        (
+            LoadForTrainQRF,
+            "feature_config",
+            {
+                "parquet_diagnostic_names": ["temperature"],
+                "cf_names": ["air_temperature"],
+                "forecast_periods": "6",
+                "cycletime": "20170101T0000Z",
+                "training_length": 1,
+                "experiments": ["test"],
+            },
+        ),
+        (PrepareAndTrainQRF, "feature_config", {"target_cf_name": "air_temperature"}),
+        (
+            TrainQuantileRegressionRandomForests,
+            "features",
+            {"target_name": "air_temperature", "n_estimators": 1},
+        ),
+        (PrepareAndApplyQRF, "feature_config", {"target_cf_name": "air_temperature"}),
+        (
+            ApplyQuantileRegressionRandomForests,
+            "features",
+            {"target_name": "air_temperature", "quantiles": [0.5]},
+        ),
+    ],
+)
+def test_plugin_stores_features(plugin_class, argument_name, kwargs):
+    """Test that the CLI facing plugins parse the configuration dictionary, and
+    that the plugins they call are given QRFFeatures."""
+    config = {
+        "air_temperature": ["mean", "percentile_90", "latitude", "hour_of_day"],
+        "distance_to_water": ["static"],
+    }
+    features = QRFFeatures.from_dict(config)
+    value = config if argument_name == "feature_config" else features
+    plugin = plugin_class(**{argument_name: value}, **kwargs)
+    assert plugin.features == features
+    assert not hasattr(plugin, "feature_config")
+
+
+def test_diagnostic_names_excludes_time_location_only_variables():
+    features = QRFFeatures.from_dict(
+        {
+            "air_temperature": ["mean", "static"],
+            "distance_to_water": ["static"],
+            "unused_diagnostic": ["latitude", "hour_of_day"],
+        }
+    )
+    assert features.diagnostic_names == ("air_temperature", "distance_to_water")
+
+
+def test_legacy_static_populates_both_unaggregated_categories():
+    features = QRFFeatures.from_dict(
+        {
+            "wind_from_direction": ["static"],
+            "air_temperature": ["mean"],
+            "distance_to_water": ["static"],
+        }
+    )
+    assert features.ancillaries == (
+        "wind_from_direction",
+        "distance_to_water",
+    )
+    assert features.deterministic_diagnostics == features.ancillaries
+    assert features.ensemble_diagnostics == (
+        EnsembleDiagnostic("air_temperature", (SimpleAggregation.MEAN,)),
+    )
+    assert features.feature_column_names == [
+        "wind_from_direction",
+        "air_temperature_mean",
+        "distance_to_water",
+    ]
+
+
+def test_distinct_ancillary_and_deterministic_features():
+    features = QRFFeatures(
+        ancillaries=("distance_to_water",),
+        deterministic_diagnostics=("wind_from_direction",),
+        ensemble_diagnostics=(
+            EnsembleDiagnostic("air_temperature", (SimpleAggregation.MEAN,)),
+        ),
+    )
+    df = pd.DataFrame(
+        {
+            "forecast_reference_time": pd.Timestamp("2017-01-01"),
+            "forecast_period": 3600,
+            "wmo_id": ["00001", "00001"],
+            "realization": [0, 1],
+            "air_temperature": [280.0, 282.0],
+            "wind_from_direction": [90.0, 90.0],
+            "distance_to_water": [2.0, 2.0],
+        }
+    )
+    prepared, columns = prep_features_from_config(df, features)
+    result = sanitise_forecast_dataframe(prepared, features)
+    assert columns == [
+        "air_temperature_mean",
+        "distance_to_water",
+        "wind_from_direction",
+    ]
+    np.testing.assert_array_equal(result[columns].values, [[281.0, 2.0, 90.0]])
+    assert "air_temperature" not in result.columns
+    assert "realization" not in result.columns
+
+
+@pytest.mark.parametrize("value", [-1, 101, np.nan, -np.inf, np.inf])
+def test_percentile_invalid(value):
+    with pytest.raises(ValueError, match="Percentile must be between 0 and 100"):
+        Percentile(value)
+
+
+@pytest.mark.parametrize("value", [0, 50.5, 100])
+def test_percentile_valid(value):
+    Percentile(value)
 
 
 def _create_forecasts(
@@ -155,6 +287,13 @@ def _create_ancil_file(return_cube: bool = False) -> Cube | pd.DataFrame:
     ).reset_index()
 
 
+def _prep_feature(df, variable_name, feature_name):
+    """Compute a single feature using prep_features_from_config."""
+    features = QRFFeatures.from_dict({variable_name: [feature_name]})
+    df, _ = prep_features_from_config(df, features)
+    return df
+
+
 def _run_train_qrf(
     feature_config,
     n_estimators,
@@ -216,7 +355,7 @@ def _run_train_qrf(
 
     plugin = TrainQuantileRegressionRandomForests(
         target_name="wind_speed_at_10m",
-        feature_config=feature_config,
+        features=QRFFeatures.from_dict(feature_config),
         n_estimators=n_estimators,
         max_depth=max_depth,
         random_state=random_state,
@@ -277,15 +416,13 @@ def test_quantile_forest_package_available():
         ("hour_of_day", np.repeat(12, 6).astype(np.int32), np.int32),
         ("hour_of_day_sin", np.repeat(0, 6).astype(np.float32), np.float32),
         ("hour_of_day_cos", np.repeat(-1, 6).astype(np.float32), np.float32),
-        ("forecast_period", np.repeat(43200, 6).astype(np.int32), np.int32),
-        ("day_of_training_period", np.repeat(0, 6).astype(np.int32), np.int32),
         ("static", np.tile([2, 3], 3).astype(np.float32), np.float32),
     ],
 )
 def test_prep_feature_single_time(
     representation, feature_name, expected, expected_dtype
 ):
-    """Test the prep_feature function for a single time."""
+    """Test computing a feature with prep_features_from_config for a single time."""
     variable_name = "wind_speed_at_10m"
 
     forecast_reference_time = "20170101T0000Z"
@@ -304,7 +441,7 @@ def test_prep_feature_single_time(
     else:
         forecast_df = forecast_df.copy()
 
-    result = prep_feature(forecast_df, variable_name, feature_name)
+    result = _prep_feature(forecast_df, variable_name, feature_name)
 
     if feature_name in [
         "mean",
@@ -359,7 +496,7 @@ def test_prep_feature_invalid_percentiles(scenario):
     with pytest.raises(
         ValueError, match="Forecast percentiles must be equally spaced."
     ):
-        prep_feature(forecast_df, variable_name, "mean")
+        _prep_feature(forecast_df, variable_name, "mean")
 
 
 def test_prep_feature_nan_exception():
@@ -375,7 +512,7 @@ def test_prep_feature_nan_exception():
     forecast_df = _add_day_of_training_period(forecast_df)
 
     with pytest.raises(ValueError, match="All computed values for feature"):
-        prep_feature(forecast_df, variable_name, "mean")
+        _prep_feature(forecast_df, variable_name, "mean")
 
 
 @pytest.mark.parametrize(
@@ -417,17 +554,11 @@ def test_prep_feature_nan_exception():
             np.tile(np.repeat([0, -1], 6), 3).astype(np.float32),
             np.float32,
         ),
-        (
-            "forecast_period",
-            np.tile(np.repeat([21600, 43200], 6), 3).astype(np.int32),
-            np.int32,
-        ),
-        ("day_of_training_period", np.repeat([0, 1, 2], 12).astype(np.int32), np.int32),
         ("static", np.tile([2, 3], 18).astype(np.float32), np.float32),
     ],
 )
 def test_prep_feature_more_times(feature_name, expected, expected_dtype):
-    """Test the prep_feature function for multiple times."""
+    """Test computing a feature with prep_features_from_config for multiple times."""
     forecast_reference_times = [
         "20170101T0000Z",
         "20170101T0000Z",
@@ -466,7 +597,7 @@ def test_prep_feature_more_times(feature_name, expected, expected_dtype):
     else:
         forecast_df = forecast_df.copy()
 
-    result = prep_feature(forecast_df, variable_name, feature_name)
+    result = _prep_feature(forecast_df, variable_name, feature_name)
 
     if feature_name in [
         "mean",
@@ -509,7 +640,6 @@ def test_prep_feature_more_times(feature_name, expected, expected_dtype):
             "wind_speed_at_10m": ["latitude", "longitude"],
             "distance_to_water": ["static"],
         },
-        {"wind_speed_at_10m": ["latitude", "longitude", "height"]},
     ],
 )
 def test_sanitise_forecast_dataframe(feature_config):
@@ -541,7 +671,7 @@ def test_sanitise_forecast_dataframe(feature_config):
     expected = expected[expected["realization"] == 1]
     expected = expected.drop(columns=["realization"])
 
-    result = sanitise_forecast_dataframe(df, feature_config)
+    result = sanitise_forecast_dataframe(df, QRFFeatures.from_dict(feature_config))
     assert_frame_equal(result, expected)
 
 
@@ -585,11 +715,9 @@ def test_prep_features_from_config(feature_config):
     if "height" in expected:
         with pytest.raises(
             ValueError,
-            match=(
-                "Feature 'height' for variable 'wind_speed_at_10m' is not supported."
-            ),
+            match="Unsupported aggregation 'height'.",
         ):
-            prep_features_from_config(df, feature_config)
+            prep_features_from_config(df, QRFFeatures.from_dict(feature_config))
     elif "surface_temperature" in feature_config.keys():
         with pytest.raises(
             ValueError,
@@ -598,9 +726,10 @@ def test_prep_features_from_config(feature_config):
                 "in the forecast DataFrame."
             ),
         ):
-            prep_features_from_config(df, feature_config)
+            prep_features_from_config(df, QRFFeatures.from_dict(feature_config))
     else:
-        _, result_names = prep_features_from_config(df, feature_config)
+        features = QRFFeatures.from_dict(feature_config)
+        _, result_names = prep_features_from_config(df, features)
         assert result_names == expected
 
 
@@ -919,6 +1048,14 @@ def test_apply_qrf(
     expected,
 ):
     """Test the ApplyQuantileRegressionRandomForests plugin."""
+    if (
+        Version(quantile_forest_version) >= Version("1.5.0")
+        and quantiles == [0.1, 0.5, 0.9]
+        and transformation is None
+    ):
+        # From 1.5.0, quantile-forest weights leaf samples by their bootstrap
+        # sample weights, which changes the predictions for this small forest.
+        expected = [[9.14, 9.3, 9.46], [6.35, 7.75, 9.15]]
     if len(quantiles) == 1:
         feature_config = {"wind_speed_at_10m": ["mean", "latitude", "longitude"]}
     else:
@@ -954,7 +1091,7 @@ def test_apply_qrf(
 
     plugin = ApplyQuantileRegressionRandomForests(
         "wind_speed_at_10m",
-        feature_config,
+        QRFFeatures.from_dict(feature_config),
         quantiles,
         transformation,
         pre_transform_addition,
@@ -1022,7 +1159,7 @@ def test_apply_qrf_alternative_configs(
 
     plugin = ApplyQuantileRegressionRandomForests(
         "wind_speed_at_10m",
-        feature_config,
+        QRFFeatures.from_dict(feature_config),
         quantiles,
         transformation,
         pre_transform_addition,
@@ -1033,3 +1170,22 @@ def test_apply_qrf_alternative_configs(
     assert result.shape == (2,)
     assert result.dtype == np.float32
     np.testing.assert_almost_equal(result, expected, decimal=2)
+
+
+def test_feature_column_names_preserve_configured_order():
+    """Test that columns follow the configuration, not the feature type."""
+    features = QRFFeatures.from_dict(
+        {
+            "wind_speed_at_10m": ["mean", "latitude", "std"],
+            "distance_to_water": ["static"],
+            "air_temperature": ["hour_of_day", "max"],
+        }
+    )
+    assert features.feature_column_names == [
+        "wind_speed_at_10m_mean",
+        "latitude",
+        "wind_speed_at_10m_std",
+        "distance_to_water",
+        "hour_of_day",
+        "air_temperature_max",
+    ]

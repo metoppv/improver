@@ -19,6 +19,7 @@ from improver import PostProcessingPlugin
 from improver.calibration import add_static_feature_from_cube_to_df, add_warning_comment
 from improver.calibration.quantile_regression_random_forest import (
     ApplyQuantileRegressionRandomForests,
+    QRFFeatures,
     quantile_forest_package_available,
 )
 from improver.ensemble_copula_coupling.utilities import choose_set_of_percentiles
@@ -90,7 +91,7 @@ class PrepareAndApplyQRF(PostProcessingPlugin):
                 forecast. If not provided, no maximum difference check will be applied.
                 If provided, must be a non-negative float. Defaults to None.
         """
-        self.feature_config = feature_config
+        self.features = QRFFeatures.from_dict(feature_config)
         self.target_cf_name = target_cf_name
         self.unique_site_id_keys = unique_site_id_keys
         self.cycletime = cycletime
@@ -155,17 +156,21 @@ class PrepareAndApplyQRF(PostProcessingPlugin):
             forecast_cube = add_warning_comment(forecast_cube)
             return None, forecast_cube
 
-        if len(cube_inputs) < len(self.feature_config.keys()):
+        required_cube_names = {
+            *self.features.diagnostic_names,
+            *self.features.ancillaries,
+        }
+        if len(cube_inputs) < len(required_cube_names):
             msg = (
                 "The number of cubes loaded is fewer than the number of features "
                 "expected. The number of cubes loaded was: "
                 f"{len(cube_inputs)}. The number of features expected was: "
-                f"{len(self.feature_config.keys())}."
+                f"{len(required_cube_names)}."
             )
             raise ValueError(msg)
 
         # If target diagnostic not a feature in the training then remove.
-        if self.target_cf_name not in self.feature_config.keys():
+        if self.target_cf_name not in required_cube_names:
             cube_inputs.remove(forecast_cube)
 
         representations = []
@@ -342,7 +347,7 @@ class PrepareAndApplyQRF(PostProcessingPlugin):
 
         calibrated_forecast = ApplyQuantileRegressionRandomForests(
             target_name=self.target_cf_name,
-            feature_config=self.feature_config,
+            features=self.features,
             quantiles=quantile_list,
             transformation=transformation,
             pre_transform_addition=pre_transform_addition,

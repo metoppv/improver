@@ -8,8 +8,9 @@ and coefficient inputs.
 
 import glob
 from collections import OrderedDict
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 
 import iris
 import joblib
@@ -25,17 +26,69 @@ from improver.utilities.cube_manipulation import MergeCubes
 from improver.utilities.flatten import flatten
 from improver.utilities.load import load_cubelist
 
+if TYPE_CHECKING:
+    import pyarrow as pa
+
 iris.FUTURE.pandas_ndim = True
 
 
 class CalibrationSchemas:
-    def __init__(self):
-        """Define the pyarrow schemas for forecast and truth parquet files."""
-        import pyarrow as pa
+    """Create the PyArrow schemas used to read calibration Parquet datasets."""
 
-        self.FORECAST_SCHEMA = pa.schema(
+    @staticmethod
+    def forecast_schema(parquet_paths: Iterable[str | Path]) -> "pa.Schema":
+        """Build a forecast schema matching the representation in parquet files.
+
+        The representation is determined by the presence of the ``percentile``
+        and ``realization`` fields in the input files, regardless of whether
+        those fields contain non-null values. Exactly one field must be present
+        across the files.
+
+        Args:
+            parquet_paths: Paths to the forecast parquet files to inspect.
+
+        Returns:
+            A PyArrow schema with either a percentile or realization field.
+
+        Raises:
+            ValueError: If no parquet paths are supplied, both representation
+                fields occur across the files, or neither field occurs.
+        """
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        paths = list(parquet_paths)
+        if not paths:
+            raise ValueError("Cannot determine forecast schema without parquet files.")
+
+        representation_fields = set()
+        for path in paths:
+            schema_names = pq.ParquetFile(path).schema_arrow.names
+            representation_fields.update(
+                {"percentile", "realization"}.intersection(schema_names)
+            )
+
+        if len(representation_fields) > 1:
+            raise ValueError(
+                "Forecast parquet files contain both 'percentile' and "
+                "'realization' fields."
+            )
+        if not representation_fields:
+            raise ValueError(
+                "Forecast parquet files contain neither 'percentile' nor "
+                "'realization' fields."
+            )
+
+        # get the one and only item in representation_fields
+        representation = next(iter(representation_fields))
+        fields = []
+        if representation == "percentile":
+            fields.append(("percentile", pa.float64()))
+        elif representation == "realization":
+            fields.append(("realization", pa.int64()))
+
+        fields.extend(
             [
-                ("percentile", pa.float64()),
                 ("forecast", pa.float32()),
                 ("altitude", pa.float32()),
                 ("blend_time", pa.timestamp("s", "utc")),
@@ -54,7 +107,14 @@ class CalibrationSchemas:
                 ("diagnostic", pa.string()),
             ]
         )
-        self.TRUTH_SCHEMA = pa.schema(
+        return pa.schema(fields)
+
+    @staticmethod
+    def truth_schema() -> "pa.Schema":
+        """Return the PyArrow schema used to read truth parquet files."""
+        import pyarrow as pa
+
+        return pa.schema(
             [
                 ("diagnostic", pa.string()),
                 ("latitude", pa.float32()),

@@ -8,11 +8,13 @@
 import pathlib
 import warnings
 from pathlib import Path
-from typing import Optional, Union
+from typing import TYPE_CHECKING, Optional, Union
 
 import iris
-import numpy as np
 import pandas as pd
+
+if TYPE_CHECKING:
+    import pyarrow as pa
 
 from improver import PostProcessingPlugin
 from improver.calibration import (
@@ -24,9 +26,11 @@ from improver.calibration import (
     split_netcdf_parquet_pickle,
 )
 from improver.calibration.quantile_regression_random_forest import (
+    QRFFeatures,
     TrainQuantileRegressionRandomForests,
     quantile_forest_package_available,
 )
+from improver.constants import SECONDS_IN_HOUR
 
 try:
     from quantile_forest import RandomForestQuantileRegressor
@@ -87,10 +91,12 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 each site, e.g. "wmo_id" or "latitude,longitude".
         """
         self.quantile_forest_installed = quantile_forest_package_available()
-        self.feature_config = feature_config
+        self.features = QRFFeatures.from_dict(feature_config)
         self.parquet_diagnostic_names = parquet_diagnostic_names
         self.cf_names = cf_names
-        self.forecast_periods = forecast_periods
+        self.forecast_periods = (
+            forecast_periods  # TODO - move forecast_periods to __init__
+        )
         self.cycletime = cycletime
         self.training_length = training_length
         self.experiments = experiments
@@ -111,7 +117,9 @@ class LoadForTrainQRF(PostProcessingPlugin):
             )
             raise ValueError(msg)
 
-    def _parse_forecast_periods(self) -> list[int]:
+    def _parse_forecast_periods(
+        self,
+    ) -> list[int]:  # TODO - move forecast_periods to __init__
         """Parse the forecast periods argument to produce a list of forecast periods
         in seconds.
 
@@ -153,31 +161,84 @@ class LoadForTrainQRF(PostProcessingPlugin):
 
         # Deduplicate and sort, then convert to seconds
         forecast_periods = sorted(set(all_periods))
-        return [fp * 3600 for fp in forecast_periods]
+        return [fp * SECONDS_IN_HOUR for fp in forecast_periods]
 
-    def _strip_unique_site_id_whitespace(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Strip whitespace from string-valued unique site ID columns. This is
-        to ensure that additional whitespace doesn't prevent sites from matching
-        between different forecast inputs and between the forecast and truth data
-        (e.g. "03003" vs "03003   ").
+    def _read_and_normalise_parquet(
+        self,
+        path: pathlib.Path | str,
+        columns: list[str],
+        filters: list[list[tuple[str, str, object]]],
+        schema: "pa.Schema",
+    ) -> pd.DataFrame:
+        """Read selected parquet data and normalise string site identifiers.
 
         Args:
-            df: DataFrame containing the forecast or truth data.
+            path: Path to the parquet file or directory.
+            columns: Columns to read from the parquet data.
+            filters: Filters to apply while reading the parquet data.
+            schema: Schema used to normalise the parquet column types.
 
         Returns:
-            DataFrame with whitespace stripped from string-valued unique site ID
-            columns.
+            DataFrame containing the selected, normalised parquet data.
         """
+        import pyarrow as pa
+        import pyarrow.compute as pc
+        import pyarrow.parquet as pq
+
+        table = pq.read_table(path, columns=columns, filters=filters, schema=schema)
+
+        # Strip whitespace from string-valued unique site ID columns. This is
+        # to ensure that additional whitespace doesn't prevent sites from matching
+        # between different forecast inputs and between the forecast and truth data
+        # (e.g. "03003" vs "03003   ").
+
         for key in self.unique_site_id_keys:
-            if key in df.columns and pd.api.types.is_string_dtype(df[key]):
-                df[key] = df[key].str.strip()
-        return df
+            field_index = table.schema.get_field_index(key)
+            if field_index < 0:
+                continue
+            field = table.schema.field(field_index)
+            if pa.types.is_string(field.type) or pa.types.is_large_string(field.type):
+                trimmed = pc.utf8_trim_whitespace(table.column(field_index))
+                table = table.set_column(field_index, field.name, trimmed)
+        return table.to_pandas()
+
+    def _forecast_merge_columns(self, representation: Optional[str]) -> list[str]:
+        columns = [
+            *self.unique_site_id_keys,
+            "forecast_reference_time",
+            "forecast_period",
+        ]
+        if representation is not None:
+            columns.append(representation)
+        return columns
+
+    def _forecast_columns_to_load(
+        self, representation: Optional[str], is_first_file: bool
+    ) -> list[str]:
+        columns = [*self._forecast_merge_columns(representation), "forecast"]
+
+        # first parquet file - also load location_features and "time" for time_features
+        if is_first_file:
+            columns.extend(
+                [
+                    "time",
+                    *map(str, self.features.location_features),
+                ]
+            )
+        return list(dict.fromkeys(columns))
+
+    def _truth_columns_to_load(self) -> list[str]:
+        return [
+            *self.unique_site_id_keys,
+            "time",
+            "ob_value",
+        ]
 
     def _read_parquet_files(
         self,
         forecast_table_path: pathlib.Path | str,
         truth_table_path: pathlib.Path | str,
-        forecast_periods: list[int],
+        forecast_periods: list[int],  # TODO - move forecast_periods to __init__
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
         """Read the forecast and truth data from parquet files.
         self.quantile_forest_installed = quantile_forest_package_available()
@@ -199,42 +260,20 @@ class LoadForTrainQRF(PostProcessingPlugin):
             ValueError: If the truth parquet file does not contain the expected
                 fields.
         """
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-
-        cycletimes = []
+        # build filters for parquet loading - blend_times and forecast_periods
+        # TODO - move to functions
+        blend_times = []
         for forecast_period in forecast_periods:
             # Load forecasts from parquet file filtering by diagnostic and blend_time.
-            cycletimes.extend(
+            blend_times.extend(
                 get_training_period_cycles(
                     self.cycletime, forecast_period, self.training_length
                 )
             )
-        cycletimes = list(set(cycletimes))
-
+        blend_times = list(set(blend_times))
         parquet_files = sorted(Path(forecast_table_path).glob("**/*.parquet"))
-        altered_schema = None
-        for parquet_file in parquet_files:
-            schema = pq.read_schema(parquet_file)
-            if schema.get_all_field_indices("percentile"):
-                altered_schema = CalibrationSchemas().FORECAST_SCHEMA
-                break
-            if schema.get_all_field_indices("realization"):
-                altered_schema = CalibrationSchemas().FORECAST_SCHEMA.remove(
-                    CalibrationSchemas().FORECAST_SCHEMA.get_field_index("percentile")
-                )
-                altered_schema = altered_schema.append(
-                    pa.field("realization", pa.int64())
-                )
-                break
-
-        if altered_schema is None:
-            msg = (
-                "The forecast parquet files are expected to contain either a "
-                "'percentile' or 'realization' field. Neither was found in any "
-                f"candidate file under: {forecast_table_path}."
-            )
-            raise ValueError(msg)
+        schema = CalibrationSchemas.forecast_schema(parquet_files)
+        representation = "percentile" if "percentile" in schema.names else "realization"
 
         forecast_df = None
         for parquet_diagnostic_name, cf_name, experiment in zip(
@@ -243,19 +282,24 @@ class LoadForTrainQRF(PostProcessingPlugin):
             filters = [
                 [
                     ("diagnostic", "==", parquet_diagnostic_name),
-                    ("blend_time", "in", cycletimes),
+                    ("blend_time", "in", blend_times),
+                    ("forecast_period", "in", sorted(set(forecast_periods))),
                     ("experiment", "==", experiment),
                 ]
             ]
 
-            additional_df = pd.read_parquet(
-                forecast_table_path,
-                filters=filters,
-                schema=altered_schema,
-                engine="pyarrow",
+            columns_to_load = self._forecast_columns_to_load(
+                representation=representation, is_first_file=forecast_df is None
             )
 
-            if additional_df.empty:
+            df = self._read_and_normalise_parquet(
+                forecast_table_path,
+                filters=filters,
+                schema=schema,
+                columns=columns_to_load,
+            )
+
+            if df.empty:
                 if forecast_df is None:
                     return None, None
                 msg = (
@@ -264,51 +308,37 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 )
                 raise ValueError(msg)
 
-            # Single shared strip call for every forecast dataframe loaded.
-            additional_df = self._strip_unique_site_id_whitespace(additional_df)
+            df.rename(columns={"forecast": cf_name}, inplace=True)
 
+            # first parquet file - no need to merge anything - assign to forecast_df
             if forecast_df is None:
-                additional_df.rename(columns={"forecast": cf_name}, inplace=True)
-                forecast_df = additional_df
+                forecast_df = df
                 continue
 
-            representation = (
-                "percentile" if "percentile" in additional_df.columns else "realization"
-            )
-            merge_on = [
-                *self.unique_site_id_keys,
-                "forecast_reference_time",
-                "forecast_period",
-                representation,
-            ]
-
+            # subsequent parquet files - need to merge into forecast_df
+            merge_on = self._forecast_merge_columns(representation).copy()
             # If e.g. percentile is all NaN as this is a deterministic diagnostic, remove this column.
-            if additional_df[representation].isna().all():
+            if representation is not None and df[representation].isna().all():
                 merge_on.remove(representation)
 
             forecast_df = add_feature_from_df_to_df(
                 forecast_df,
-                additional_df.rename(columns={"forecast": cf_name}),
+                df,
                 cf_name,
                 merge_on,
             )
 
-        forecast_df = forecast_df[
-            forecast_df["forecast_period"].isin(
-                pd.to_timedelta(np.array(forecast_periods), unit="s")
-            )
-        ].reset_index(drop=True)
+        # TODO - what is the index - is it helpful for the adding of features, can we reset earlier?
+        forecast_df = forecast_df.reset_index(drop=True)
 
         # Load truths from parquet file filtering by diagnostic.
         filters = [[("diagnostic", "==", self.parquet_diagnostic_names[0])]]
-        truth_df = pd.read_parquet(
+        truth_df = self._read_and_normalise_parquet(
             truth_table_path,
             filters=filters,
-            schema=CalibrationSchemas().TRUTH_SCHEMA,
-            engine="pyarrow",
+            schema=CalibrationSchemas.truth_schema(),
+            columns=self._truth_columns_to_load(),
         )
-
-        truth_df = self._strip_unique_site_id_whitespace(truth_df)
 
         if truth_df.empty:
             msg = (
@@ -358,6 +388,8 @@ class LoadForTrainQRF(PostProcessingPlugin):
             msg = "The quantile-forest package is not installed. Skipping training of Quantile Regression Random Forests."
             warnings.warn(msg)
             return None, None, None
+
+        # identify ancillary cubes, forecast and truth parquets from inputs
         cube_inputs, parquets, _ = split_netcdf_parquet_pickle(file_paths)
 
         # If there are no parquet files, return None.
@@ -374,10 +406,12 @@ class LoadForTrainQRF(PostProcessingPlugin):
             warnings.warn(msg)
             return None, None, None
 
+        # TODO - move to the init
         forecast_periods = self._parse_forecast_periods()
         forecast_df, truth_df = self._read_parquet_files(
             forecast_table_path, truth_table_path, forecast_periods
         )
+
         if forecast_df is None:
             msg = (
                 "The forecast parquet files are empty after filtering. "
@@ -388,10 +422,14 @@ class LoadForTrainQRF(PostProcessingPlugin):
 
         if cube_inputs is None:
             cube_inputs = iris.cube.CubeList()
+        required_columns = {
+            *self.features.diagnostic_names,
+            *self.features.ancillaries,
+        }
         missing_features = (
-            set(self.feature_config.keys())
+            required_columns
             - set(forecast_df.columns)
-            - set([c.name() for c in cube_inputs])
+            - {c.name() for c in cube_inputs}
         )
 
         if len(missing_features) > 0:
@@ -438,7 +476,7 @@ class PrepareAndTrainQRF(PostProcessingPlugin):
                 each site, e.g. "wmo_id" or ["latitude", "longitude"].
             kwargs: Additional keyword arguments for the quantile regression model.
         """
-        self.feature_config = feature_config
+        self.features = QRFFeatures.from_dict(feature_config)
         self.target_cf_name = target_cf_name
         self.n_estimators = n_estimators
         self.max_depth = max_depth
@@ -491,26 +529,23 @@ class PrepareAndTrainQRF(PostProcessingPlugin):
         if cube_inputs is None or len(cube_inputs) == 0:
             return forecast_df
 
-        for feature_name, feature_list in self.feature_config.items():
-            for feature in feature_list:
-                if feature == "static":
-                    # Use the cube's data directly as a feature.
-                    constr = iris.Constraint(name=feature_name)
-                    # Static features can be provided either as a cube or as a column
-                    # in the forecast DataFrame.
-                    try:
-                        feature_cube = cube_inputs.extract_cube(constr)
-                    except iris.exceptions.ConstraintMismatchError:
-                        feature_cube = None
-                    if not feature_cube:
-                        continue
-                    forecast_df = add_static_feature_from_cube_to_df(
-                        forecast_df,
-                        feature_cube,
-                        feature_name,
-                        [*self.unique_site_id_keys],
-                        float_decimals=self.float_decimals,
-                    )
+        for feature_name in self.features.ancillaries:
+            constr = iris.Constraint(name=feature_name)
+            # Static features can be provided either as a cube or as a column
+            # in the forecast DataFrame.
+            try:
+                feature_cube = cube_inputs.extract_cube(constr)
+            except iris.exceptions.ConstraintMismatchError:
+                feature_cube = None
+            if not feature_cube:
+                continue
+            forecast_df = add_static_feature_from_cube_to_df(
+                forecast_df,
+                feature_cube,
+                feature_name,
+                [*self.unique_site_id_keys],
+                float_decimals=self.float_decimals,
+            )
         return forecast_df
 
     def filter_bad_sites(
@@ -518,21 +553,22 @@ class PrepareAndTrainQRF(PostProcessingPlugin):
         forecast_df: pd.DataFrame,
         truth_df: pd.DataFrame,
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
-        """Remove sites that have NaNs in the data.
+        """Keep valid truth rows and forecast/truth rows matching by site and time.
+
+        Truth rows with missing observations or site identifiers are removed.
+        Forecast and truth rows are then restricted to site/time pairs present in
+        both DataFrames.
 
         Args:
-            feature_df: DataFrame containing the forecast data with features.
+            forecast_df: DataFrame containing the forecast data with features.
             truth_df: DataFrame containing the truth data.
 
         Returns:
-            Tuple containing:
-                - DataFrame containing the forecast data with bad sites removed.
-                - DataFrame containing the truth data with bad sites removed.
+            Tuple containing the filtered forecast and truth DataFrames.
 
         Raises:
-            ValueError: If the truth DataFrame is empty after removing NaNs.
-            ValueError: If there are no matching sites and times between the
-                forecast and truth DataFrames after removing NaNs.
+            ValueError: If the truth DataFrame is empty after removing incomplete
+                rows or after matching site/time pairs.
         """
         truth_df.dropna(subset=["ob_value"] + [*self.unique_site_id_keys], inplace=True)
 
@@ -540,14 +576,18 @@ class PrepareAndTrainQRF(PostProcessingPlugin):
             msg = "Empty truth DataFrame after removing NaNs."
             raise ValueError(msg)
 
-        # Include time in the index, so that forecasts will be dropped if they
-        # correspond to a site and time that is not in the truth data.
-        forecast_index = forecast_df.set_index(
-            [*self.unique_site_id_keys] + ["time"]
-        ).index
-        truth_index = truth_df.set_index([*self.unique_site_id_keys] + ["time"]).index
-        forecast_df = forecast_df[forecast_index.isin(truth_index)]
-        truth_df = truth_df[truth_index.isin(forecast_index)]
+        # Match by site and time, building indexes from only the required key columns.
+        match_columns = [*self.unique_site_id_keys, "time"]
+
+        # Creating two MultiIndexes and creating masks using pd.MultiIndex.from_frame() has a MUCH smaller memory footprint than
+        #   the original implementation that used df.set_index().index
+        forecast_index = pd.MultiIndex.from_frame(forecast_df[match_columns])
+        truth_index = pd.MultiIndex.from_frame(truth_df[match_columns])
+
+        forecast_mask = forecast_index.isin(truth_index)
+        truth_mask = truth_index.isin(forecast_index)
+        forecast_df = forecast_df.loc[forecast_mask]
+        truth_df = truth_df.loc[truth_mask]
 
         if truth_df.empty:
             msg = (
@@ -602,7 +642,7 @@ class PrepareAndTrainQRF(PostProcessingPlugin):
 
         result = TrainQuantileRegressionRandomForests(
             target_name=self.target_cf_name,
-            feature_config=self.feature_config,
+            features=self.features,
             n_estimators=self.n_estimators,
             max_depth=self.max_depth,
             max_samples=self.max_samples,

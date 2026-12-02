@@ -17,6 +17,7 @@ import pytest
 from iris.cube import CubeList
 
 from improver.calibration import (
+    CalibrationSchemas,
     add_feature_from_df_to_df,
     add_static_feature_from_cube_to_df,
     add_warning_comment,
@@ -42,6 +43,73 @@ from improver_tests import ImproverTest
 pyarrow_installed = True
 if not importlib.util.find_spec("pyarrow"):
     pyarrow_installed = False
+
+
+@pytest.mark.skipif(not pyarrow_installed, reason="pyarrow not installed")
+@pytest.mark.parametrize(
+    "representation",
+    ["percentile", "realization", "all_null_percentile"],
+)
+def test_calibration_forecast_schema_matches_parquet_representation(
+    tmp_path, representation
+):
+    """Test that the forecast schema includes the representation in the files."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    fields = {"forecast": pa.array([1.0], type=pa.float32())}
+    if representation in ("percentile", "all_null_percentile"):
+        percentile_values = [50.0] if representation == "percentile" else [None]
+        fields["percentile"] = pa.array(percentile_values, type=pa.float64())
+    elif representation == "realization":
+        fields["realization"] = pa.array([0], type=pa.int64())
+    path = tmp_path / "forecast.parquet"
+    pq.write_table(pa.table(fields), path)
+
+    schema = CalibrationSchemas.forecast_schema([path])
+
+    assert ("percentile" in schema.names) == (
+        representation in ("percentile", "all_null_percentile")
+    )
+    assert ("realization" in schema.names) == (representation == "realization")
+    assert "forecast" in schema.names
+
+
+@pytest.mark.skipif(not pyarrow_installed, reason="pyarrow not installed")
+def test_calibration_forecast_schema_rejects_missing_representation(tmp_path):
+    """Test that a file without either representation field is rejected."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    path = tmp_path / "forecast.parquet"
+    pq.write_table(
+        pa.table({"forecast": pa.array([1.0], type=pa.float32())}),
+        path,
+    )
+
+    with pytest.raises(ValueError, match="neither 'percentile' nor 'realization'"):
+        CalibrationSchemas.forecast_schema([path])
+
+
+@pytest.mark.skipif(not pyarrow_installed, reason="pyarrow not installed")
+def test_calibration_forecast_schema_rejects_mixed_representations(tmp_path):
+    """Test that percentile and realization files cannot share one schema."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    percentile_path = tmp_path / "percentile.parquet"
+    realization_path = tmp_path / "realization.parquet"
+    pq.write_table(
+        pa.table({"percentile": pa.array([50.0], type=pa.float64())}),
+        percentile_path,
+    )
+    pq.write_table(
+        pa.table({"realization": pa.array([0], type=pa.int64())}),
+        realization_path,
+    )
+
+    with pytest.raises(ValueError, match="both 'percentile' and 'realization'"):
+        CalibrationSchemas.forecast_schema([percentile_path, realization_path])
 
 
 class Test_split_forecasts_and_truth(unittest.TestCase):
