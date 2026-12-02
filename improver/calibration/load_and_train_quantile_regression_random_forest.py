@@ -553,21 +553,22 @@ class PrepareAndTrainQRF(PostProcessingPlugin):
         forecast_df: pd.DataFrame,
         truth_df: pd.DataFrame,
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
-        """Remove sites that have NaNs in the data.
+        """Keep valid truth rows and forecast/truth rows matching by site and time.
+
+        Truth rows with missing observations or site identifiers are removed.
+        Forecast and truth rows are then restricted to site/time pairs present in
+        both DataFrames.
 
         Args:
-            feature_df: DataFrame containing the forecast data with features.
+            forecast_df: DataFrame containing the forecast data with features.
             truth_df: DataFrame containing the truth data.
 
         Returns:
-            Tuple containing:
-                - DataFrame containing the forecast data with bad sites removed.
-                - DataFrame containing the truth data with bad sites removed.
+            Tuple containing the filtered forecast and truth DataFrames.
 
         Raises:
-            ValueError: If the truth DataFrame is empty after removing NaNs.
-            ValueError: If there are no matching sites and times between the
-                forecast and truth DataFrames after removing NaNs.
+            ValueError: If the truth DataFrame is empty after removing incomplete
+                rows or after matching site/time pairs.
         """
         truth_df.dropna(subset=["ob_value"] + [*self.unique_site_id_keys], inplace=True)
 
@@ -575,14 +576,18 @@ class PrepareAndTrainQRF(PostProcessingPlugin):
             msg = "Empty truth DataFrame after removing NaNs."
             raise ValueError(msg)
 
-        # Include time in the index, so that forecasts will be dropped if they
-        # correspond to a site and time that is not in the truth data.
-        forecast_index = forecast_df.set_index(
-            [*self.unique_site_id_keys] + ["time"]
-        ).index
-        truth_index = truth_df.set_index([*self.unique_site_id_keys] + ["time"]).index
-        forecast_df = forecast_df[forecast_index.isin(truth_index)]
-        truth_df = truth_df[truth_index.isin(forecast_index)]
+        # Match by site and time, building indexes from only the required key columns.
+        match_columns = [*self.unique_site_id_keys, "time"]
+
+        # Creating two MultiIndexes and creating masks using pd.MultiIndex.from_frame() has a MUCH smaller memory footprint than
+        #   the original implementation that used df.set_index().index
+        forecast_index = pd.MultiIndex.from_frame(forecast_df[match_columns])
+        truth_index = pd.MultiIndex.from_frame(truth_df[match_columns])
+
+        forecast_mask = forecast_index.isin(truth_index)
+        truth_mask = truth_index.isin(forecast_index)
+        forecast_df = forecast_df.loc[forecast_mask]
+        truth_df = truth_df.loc[truth_mask]
 
         if truth_df.empty:
             msg = (
