@@ -7,7 +7,7 @@ dependencies:
   # Required
   - cartopy
   - clize
-  - iris
+  - iris=3.16
   - joblib
   - numpy=2.2
   - pandas>=3

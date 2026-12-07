@@ -12,7 +12,7 @@ dependencies:
   # Required
   - cartopy
   - clize
-  - iris
+  - iris=3.16
   - joblib
   - numpy=2.2
   - pandas<3  # https://github.com/SciTools/iris/issues/6761
