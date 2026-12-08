@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from improver.calibration import get_training_period_cycles
 from improver.calibration.load_and_train_quantile_regression_random_forest import (
     LoadForTrainQRF,
     PrepareAndTrainQRF,
@@ -807,6 +808,9 @@ def test_load_for_qrf_projects_columns_and_pushes_filters(tmp_path, monkeypatch)
     ]
     assert truth_calls[0]["columns"] == ["wmo_id", "time", "ob_value"]
 
+    expected_forecast_reference_times = get_training_period_cycles(
+        "20170103T0000Z", 6 * 3600, 2
+    )
     for filters, diagnostic, experiment in zip(
         (call["filters"] for call in forecast_calls),
         ("temperature_at_screen_level", "wind_speed_at_10m"),
@@ -814,7 +818,8 @@ def test_load_for_qrf_projects_columns_and_pushes_filters(tmp_path, monkeypatch)
     ):
         predicates = filters[0]
         assert predicates[0] == ("diagnostic", "==", diagnostic)
-        assert predicates[1][0:2] == ("blend_time", "in")
+        assert predicates[1][0:2] == ("forecast_reference_time", "in")
+        assert set(predicates[1][2]) == set(expected_forecast_reference_times)
         assert predicates[2] == ("forecast_period", "in", [6 * 3600])
         assert predicates[3] == ("experiment", "==", experiment)
     assert truth_calls[0]["filters"] == [
