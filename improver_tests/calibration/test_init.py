@@ -92,13 +92,18 @@ def test_calibration_forecast_schema_rejects_missing_representation(tmp_path):
 
 
 @pytest.mark.skipif(not pyarrow_installed, reason="pyarrow not installed")
-def test_calibration_forecast_schema_rejects_mixed_representations(tmp_path):
-    """Test that percentile and realization files cannot share one schema."""
+def test_calibration_forecast_schema_uses_first_representation_found(tmp_path):
+    """Test schema lookup skips missing representation fields, then stops."""
     import pyarrow as pa
     import pyarrow.parquet as pq
 
+    no_representation_path = tmp_path / "no_representation.parquet"
     percentile_path = tmp_path / "percentile.parquet"
     realization_path = tmp_path / "realization.parquet"
+    pq.write_table(
+        pa.table({"forecast": pa.array([1.0], type=pa.float32())}),
+        no_representation_path,
+    )
     pq.write_table(
         pa.table({"percentile": pa.array([50.0], type=pa.float64())}),
         percentile_path,
@@ -108,8 +113,38 @@ def test_calibration_forecast_schema_rejects_mixed_representations(tmp_path):
         realization_path,
     )
 
-    with pytest.raises(ValueError, match="both 'percentile' and 'realization'"):
-        CalibrationSchemas.forecast_schema([percentile_path, realization_path])
+    schema = CalibrationSchemas.forecast_schema(
+        [no_representation_path, percentile_path, realization_path]
+    )
+
+    assert "percentile" in schema.names
+    assert "realization" not in schema.names
+
+
+@pytest.mark.skipif(not pyarrow_installed, reason="pyarrow not installed")
+def test_calibration_forecast_schema_prefers_percentile_when_both_are_present(
+    tmp_path,
+):
+    """Test that percentile takes precedence when one file contains both fields."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    path = tmp_path / "forecast.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "forecast": pa.array([1.0], type=pa.float32()),
+                "percentile": pa.array([50.0], type=pa.float64()),
+                "realization": pa.array([0], type=pa.int64()),
+            }
+        ),
+        path,
+    )
+
+    schema = CalibrationSchemas.forecast_schema([path])
+
+    assert "percentile" in schema.names
+    assert "realization" not in schema.names
 
 
 class Test_split_forecasts_and_truth(unittest.TestCase):

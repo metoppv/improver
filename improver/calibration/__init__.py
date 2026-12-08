@@ -39,10 +39,10 @@ class CalibrationSchemas:
     def forecast_schema(parquet_paths: Iterable[str | Path]) -> "pa.Schema":
         """Build a forecast schema matching the representation in parquet files.
 
-        The representation is determined by the presence of the ``percentile``
-        and ``realization`` fields in the input files, regardless of whether
-        those fields contain non-null values. Exactly one field must be present
-        across the files.
+        The representation is determined by the first file containing either the
+        ``percentile`` or ``realization`` field, regardless of whether the field
+        contains non-null values. If both are present in that file, ``percentile``
+        is preferred.
 
         Args:
             parquet_paths: Paths to the forecast parquet files to inspect.
@@ -51,8 +51,8 @@ class CalibrationSchemas:
             A PyArrow schema with either a percentile or realization field.
 
         Raises:
-            ValueError: If no parquet paths are supplied, both representation
-                fields occur across the files, or neither field occurs.
+        ValueError: If no parquet paths are supplied or no file contains either
+            representation field.
         """
         import pyarrow as pa
         import pyarrow.parquet as pq
@@ -61,26 +61,24 @@ class CalibrationSchemas:
         if not paths:
             raise ValueError("Cannot determine forecast schema without parquet files.")
 
-        representation_fields = set()
+        representation = None
         for path in paths:
             schema_names = pq.ParquetFile(path).schema_arrow.names
-            representation_fields.update(
-                {"percentile", "realization"}.intersection(schema_names)
-            )
+            # Stop once a file identifies the representation: inspecting every
+            # Parquet footer is very slow for these large datasets.
+            if "percentile" in schema_names:
+                representation = "percentile"
+                break
+            if "realization" in schema_names:
+                representation = "realization"
+                break
 
-        if len(representation_fields) > 1:
-            raise ValueError(
-                "Forecast parquet files contain both 'percentile' and "
-                "'realization' fields."
-            )
-        if not representation_fields:
+        if representation is None:
             raise ValueError(
                 "Forecast parquet files contain neither 'percentile' nor "
                 "'realization' fields."
             )
 
-        # get the one and only item in representation_fields
-        representation = next(iter(representation_fields))
         fields = []
         if representation == "percentile":
             fields.append(("percentile", pa.float64()))
