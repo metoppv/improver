@@ -260,17 +260,17 @@ class LoadForTrainQRF(PostProcessingPlugin):
             ValueError: If the truth parquet file does not contain the expected
                 fields.
         """
-        # build filters for parquet loading - blend_times and forecast_periods
+        # build filters for parquet loading - forecast_reference_times and forecast_periods
         # TODO - move to functions
-        blend_times = []
+        forecast_reference_times = []
         for forecast_period in forecast_periods:
-            # Load forecasts from parquet file filtering by diagnostic and blend_time.
-            blend_times.extend(
+            # Load forecasts from parquet file filtering by diagnostic and forecast_reference_time.
+            forecast_reference_times.extend(
                 get_training_period_cycles(
                     self.cycletime, forecast_period, self.training_length
                 )
             )
-        blend_times = list(set(blend_times))
+        forecast_reference_times = list(set(forecast_reference_times))
         parquet_files = sorted(Path(forecast_table_path).glob("**/*.parquet"))
         schema = CalibrationSchemas.forecast_schema(parquet_files)
         representation = "percentile" if "percentile" in schema.names else "realization"
@@ -282,7 +282,7 @@ class LoadForTrainQRF(PostProcessingPlugin):
             filters = [
                 [
                     ("diagnostic", "==", parquet_diagnostic_name),
-                    ("blend_time", "in", blend_times),
+                    ("forecast_reference_time", "in", forecast_reference_times),
                     ("forecast_period", "in", sorted(set(forecast_periods))),
                     ("experiment", "==", experiment),
                 ]
@@ -365,7 +365,7 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 longitude and altitude.
                 - The path to a Parquet file containing the forecasts to be used
                 for calibration. The expected columns within the Parquet file are:
-                forecast, blend_time, forecast_period, forecast_reference_time, time,
+                forecast, forecast_period, forecast_reference_time, time,
                 wmo_id, percentile, diagnostic, latitude, longitude, period, height,
                 cf_name, units. Please note that the presence of a forecast_period
                 column is used to separate the forecast parquet file from the truth
