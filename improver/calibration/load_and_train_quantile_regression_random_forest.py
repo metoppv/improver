@@ -28,6 +28,9 @@ from improver.calibration import (
 from improver.calibration.quantile_regression_random_forest import (
     QRFFeatures,
     TrainQuantileRegressionRandomForests,
+    _check_valid_transformation,
+    get_forecast_key_columns,
+    prepare_diagnostic_features,
     quantile_forest_package_available,
 )
 from improver.constants import SECONDS_IN_HOUR
@@ -54,6 +57,8 @@ class LoadForTrainQRF(PostProcessingPlugin):
         training_length: int,
         experiments: list[str],
         unique_site_id_keys: Union[list[str], str] = "wmo_id",
+        transformation: Optional[str] = None,
+        pre_transform_addition: float = 0,
     ):
         """Initialise the LoadForTrainQRF plugin.
 
@@ -89,6 +94,9 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 and cf_names lists.
             unique_site_id_key: The names of the coordinates that uniquely identify
                 each site, e.g. "wmo_id" or "latitude,longitude".
+            transformation: Transformation applied to the target diagnostic before
+                computing its ensemble features.
+            pre_transform_addition: Addition applied before the transformation.
         """
         self.quantile_forest_installed = quantile_forest_package_available()
         self.features = QRFFeatures.from_dict(feature_config)
@@ -100,6 +108,9 @@ class LoadForTrainQRF(PostProcessingPlugin):
         self.cycletime = cycletime
         self.training_length = training_length
         self.experiments = experiments
+        _check_valid_transformation(transformation)
+        self.transformation = transformation
+        self.pre_transform_addition = pre_transform_addition
         if isinstance(unique_site_id_keys, str):
             unique_site_id_keys = [unique_site_id_keys]
         self.unique_site_id_keys = unique_site_id_keys
@@ -116,6 +127,11 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 f"{len(experiments)}, respectively."
             )
             raise ValueError(msg)
+
+    @property
+    def calibration_target_name(self) -> str:
+        """CF name of the diagnostic being calibrated, listed first in cf_names."""
+        return self.cf_names[0]
 
     def _parse_forecast_periods(
         self,
@@ -222,7 +238,7 @@ class LoadForTrainQRF(PostProcessingPlugin):
             columns.extend(
                 [
                     "time",
-                    *map(str, self.features.location_features),
+                    *self.features.location_feature_names,
                 ]
             )
         return list(dict.fromkeys(columns))
@@ -240,8 +256,10 @@ class LoadForTrainQRF(PostProcessingPlugin):
         truth_table_path: pathlib.Path | str,
         forecast_periods: list[int],  # TODO - move forecast_periods to __init__
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
-        """Read the forecast and truth data from parquet files.
-        self.quantile_forest_installed = quantile_forest_package_available()
+        """Read and reduce each forecast diagnostic before joining on forecast keys.
+
+        Truth observations are loaded without deduplication. Forecast duplicates
+        keep their first row with a warning; forecast keys are validated after filtering.
         Args:
             forecast_table_path: Path to the forecast parquet file.
             truth_table_path: Path to the truth parquet file.
@@ -249,7 +267,7 @@ class LoadForTrainQRF(PostProcessingPlugin):
 
         Returns:
             Tuple containing:
-                - DataFrame containing the forecast data.
+                - DataFrame containing one feature row per forecast key.
                 - DataFrame containing the truth data.
 
         Raises:
@@ -309,6 +327,17 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 raise ValueError(msg)
 
             df.rename(columns={"forecast": cf_name}, inplace=True)
+            # validate forecast keys and representation, keep only first row in case of duplication and warn
+            # apply configured aggregations when this diagnostic is an ensemble feature
+            df = prepare_diagnostic_features(
+                df,
+                cf_name,
+                self.features,
+                calibration_target_name=self.calibration_target_name,
+                transformation=self.transformation,
+                pre_transform_addition=self.pre_transform_addition,
+                unique_site_id_keys=self.unique_site_id_keys,
+            )
 
             # first parquet file - no need to merge anything - assign to forecast_df
             if forecast_df is None:
@@ -316,16 +345,13 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 continue
 
             # subsequent parquet files - need to merge into forecast_df
-            merge_on = self._forecast_merge_columns(representation).copy()
-            # If e.g. percentile is all NaN as this is a deterministic diagnostic, remove this column.
-            if representation is not None and df[representation].isna().all():
-                merge_on.remove(representation)
-
+            forecast_key_columns = get_forecast_key_columns(self.unique_site_id_keys)
             forecast_df = add_feature_from_df_to_df(
                 forecast_df,
                 df,
-                cf_name,
-                merge_on,
+                [column for column in df.columns if column not in forecast_key_columns],
+                forecast_key_columns,
+                validate="one_to_one",
             )
 
         # TODO - what is the index - is it helpful for the adding of features, can we reset earlier?
@@ -374,7 +400,8 @@ class LoadForTrainQRF(PostProcessingPlugin):
 
         Returns:
             Tuple containing:
-                - DataFrame containing the forecast data.
+                - DataFrame containing one feature row per forecast key, already
+                  transformed and reduced for PrepareAndTrainQRF.
                 - DataFrame containing the truth data.
                 - List of cubes containing additional features.
 
@@ -422,10 +449,7 @@ class LoadForTrainQRF(PostProcessingPlugin):
 
         if cube_inputs is None:
             cube_inputs = iris.cube.CubeList()
-        required_columns = {
-            *self.features.diagnostic_names,
-            *self.features.ancillaries,
-        }
+        required_columns = set(self.features.input_feature_column_names)
         missing_features = (
             required_columns
             - set(forecast_df.columns)
@@ -603,6 +627,8 @@ class PrepareAndTrainQRF(PostProcessingPlugin):
         forecast_df: pd.DataFrame,
         truth_df: pd.DataFrame,
         cube_inputs: Optional[iris.cube.CubeList] = None,
+        *,
+        features_prepared: bool = True,
     ) -> Optional[tuple[RandomForestQuantileRegressor, str, float]]:
         """Load input files and train a Quantile Regression Random Forest (QRF)
         model. This model can be applied later to calibrate the forecast. Two sources
@@ -613,6 +639,9 @@ class PrepareAndTrainQRF(PostProcessingPlugin):
             forecast_df: DataFrame containing the forecast data.
             truth_df: DataFrame containing the truth data.
             cube_inputs: List of cubes containing additional features.
+            features_prepared: Inputs have one row per forecast key as returned by
+                LoadForTrainQRF by default. Transformation settings must match that
+                loader. Set False only when supplying member-level data directly.
 
         Returns: A tuple containing:
             - The trained RandomForestQuantileRegressor model.
@@ -651,7 +680,7 @@ class PrepareAndTrainQRF(PostProcessingPlugin):
             pre_transform_addition=self.pre_transform_addition,
             unique_site_id_keys=self.unique_site_id_keys,
             **self.kwargs,
-        )(forecast_df, truth_df)
+        )(forecast_df, truth_df, features_prepared=features_prepared)
 
         # Create a tuple that returns the model, transformation and
         # pre_transform_addition to allow these to be saved together.

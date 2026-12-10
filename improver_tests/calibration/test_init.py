@@ -1603,5 +1603,37 @@ def test_add_feature_from_df_to_df(
             np.array_equal(result_df[merge_column], data_df[merge_column])
 
 
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_add_multiple_features_with_rounded_unique_keys(duplicate):
+    """Batch feature joins retain float-key tolerance and validate cardinality."""
+    forecast = pd.DataFrame({"latitude": [51.0, 52.0]})
+    features = pd.DataFrame(
+        {
+            "latitude": [52.00001, 51.00001],
+            "wind_mean": [20.0, 10.0],
+            "wind_std": [2.0, 1.0],
+        }
+    )
+    if duplicate:
+        features = pd.concat([features, features.iloc[[1]]], ignore_index=True)
+        with pytest.raises(pd.errors.MergeError, match="not a one-to-one merge"):
+            add_feature_from_df_to_df(
+                forecast,
+                features,
+                ["wind_mean", "wind_std"],
+                ["latitude"],
+                validate="one_to_one",
+            )
+    else:
+        result = add_feature_from_df_to_df(
+            forecast,
+            features,
+            ["wind_mean", "wind_std"],
+            ["latitude"],
+            validate="one_to_one",
+        )
+        np.testing.assert_allclose(result, [[51, 10, 1], [52, 20, 2]])
+
+
 if __name__ == "__main__":
     unittest.main()

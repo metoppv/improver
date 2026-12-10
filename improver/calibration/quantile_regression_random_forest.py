@@ -6,6 +6,7 @@
 
 import json
 import re
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
@@ -223,6 +224,13 @@ class QRFFeatures:
         with open(path) as file:
             return cls.from_dict(json.load(file))
 
+    def get_ensemble_diagnostic(self, name: str) -> EnsembleDiagnostic | None:
+        """Return the ensemble diagnostic configured for this name, if any."""
+        for diagnostic in self.ensemble_diagnostics:
+            if diagnostic.name == name:
+                return diagnostic
+        return None
+
     @property
     def ensemble_diagnostic_names(self) -> tuple[str, ...]:
         """Names of ensemble diagnostics whose values are used for aggregation."""
@@ -243,19 +251,54 @@ class QRFFeatures:
         )
 
     @property
-    def feature_column_names(self) -> list[str]:
-        """Feature columns, in the configured order when built by from_dict."""
-        if self.column_order:
-            return list(self.column_order)
-        names = [n for d in self.ensemble_diagnostics for n in d.column_names]
+    def ensemble_feature_column_names(self) -> list[str]:
+        """Names of the features produced by ensemble aggregation."""
+        return [
+            name
+            for diagnostic in self.ensemble_diagnostics
+            for name in diagnostic.column_names
+        ]
+
+    @property
+    def location_feature_names(self) -> list[str]:
+        """Names of the location features."""
+        return [str(n) for n in self.location_features]
+
+    @property
+    def time_feature_names(self) -> list[str]:
+        """Names of the time features."""
+        return [str(n) for n in self.time_features]
+
+    @property
+    def input_feature_column_names(self) -> list[str]:
+        """Feature columns supplied by forecast or ancillary data.
+
+        Time features are excluded because they are derived from the validity time.
+        """
         return list(
             dict.fromkeys(
                 [
-                    *names,
-                    *map(str, self.location_features),
-                    *map(str, self.time_features),
+                    *self.ensemble_feature_column_names,
+                    *self.location_feature_names,
                     *self.ancillaries,
-                    *self.deterministic_diagnostics,
+                    *self.deterministic_diagnostic_names,
+                ]
+            )
+        )
+
+    @property
+    def all_feature_column_names(self) -> list[str]:
+        """Feature columns, in the configured order when built by from_dict."""
+        if self.column_order:
+            return list(self.column_order)
+        return list(
+            dict.fromkeys(
+                [
+                    *self.ensemble_feature_column_names,
+                    *self.location_feature_names,
+                    *self.time_feature_names,
+                    *self.ancillaries,
+                    *self.deterministic_diagnostic_names,
                 ]
             )
         )
@@ -383,6 +426,154 @@ def add_time_feature(df: pd.DataFrame, feature: TimeFeature) -> pd.DataFrame:
     return df
 
 
+def get_forecast_key_columns(unique_site_id_keys: Union[list[str], str]) -> list[str]:
+    """Columns identifying a forecast independently of its ensemble member."""
+    if isinstance(unique_site_id_keys, str):
+        unique_site_id_keys = [unique_site_id_keys]
+    return ["forecast_reference_time", "forecast_period", *unique_site_id_keys]
+
+
+def normalise_diagnostic_dataframe(
+    df: pd.DataFrame,
+    diagnostic_name: str,
+    unique_site_id_keys: Union[list[str], str] = "wmo_id",
+) -> pd.DataFrame:
+    """Validate forecast keys and keep the first row for each forecast/member key.
+
+    All-null representation columns denote deterministic inputs and are dropped.
+    Partially null representation columns are ambiguous and rejected. Duplicates,
+    including those with conflicting values, retain the first row in input order
+    and generate one warning per diagnostic.
+    """
+    forecast_key_columns = get_forecast_key_columns(unique_site_id_keys)
+
+    # check that the forecast_key_columns are present and have no null values
+    missing = [column for column in forecast_key_columns if column not in df.columns]
+    if missing:
+        raise ValueError(
+            f"Diagnostic '{diagnostic_name}' is missing forecast key columns: {missing}."
+        )
+    null_columns = [
+        column for column in forecast_key_columns if df[column].isna().any()
+    ]
+    if null_columns:
+        raise ValueError(
+            f"Diagnostic '{diagnostic_name}' contains null forecast keys in columns: "
+            f"{null_columns}."
+        )
+
+    representations = [
+        column for column in ("percentile", "realization") if column in df.columns
+    ]
+
+    # drop representation columns that have all null values
+    df = df.drop(
+        columns=[column for column in representations if df[column].isna().all()]
+    )
+    representations = [column for column in representations if column in df.columns]
+
+    # ensure there is at most 1 representation column
+    if len(representations) > 1:
+        raise ValueError(
+            f"Diagnostic '{diagnostic_name}' contains both percentile and realization."
+        )
+
+    # ensure that remaining representation columns have no nulls
+    for column in representations:
+        if df[column].isna().any():
+            raise ValueError(
+                f"Diagnostic '{diagnostic_name}' contains partially null "
+                f"representation column '{column}'."
+            )
+
+    # drop duplicated rows and warn
+    duplicate_rows = df.duplicated(forecast_key_columns + representations, keep="first")
+    if duplicate_rows.any():
+        warnings.warn(
+            f"Diagnostic '{diagnostic_name}': dropping rows with duplicate "
+            f"forecast/member keys (count: {duplicate_rows.sum()}); "
+            "keeping the first row in input order.",
+            stacklevel=2,
+        )
+        df = df.loc[~duplicate_rows]
+    return df
+
+
+def prepare_diagnostic_features(
+    df: pd.DataFrame,
+    diagnostic_name: str,
+    features: QRFFeatures,
+    calibration_target_name: str,
+    transformation: Optional[str] = None,
+    pre_transform_addition: float = 0,
+    unique_site_id_keys: Union[list[str], str] = "wmo_id",
+) -> pd.DataFrame:
+    """Reduce one diagnostic to one feature row per forecast key before joining.
+
+    Each diagnostic uses its own available members, not the members matched by
+    another diagnostic. Only the target diagnostic's values are transformed.
+    Existing aggregation implementations define statistics and threshold handling.
+    Metadata is retained from the first row for each forecast key. Deterministic values
+    are retained without ensemble aggregation.
+    """
+    # validate forecast keys and representation, keep only first row in case of duplication and warn
+    df = normalise_diagnostic_dataframe(df, diagnostic_name, unique_site_id_keys)
+
+    # if this is the calibration_target then apply a transformation, otherwise don't
+    if diagnostic_name == calibration_target_name:
+        df[diagnostic_name] = apply_transformation(
+            df[diagnostic_name], transformation, pre_transform_addition
+        )
+
+    # apply configured aggregations when this diagnostic is an ensemble feature
+    diagnostic = features.get_ensemble_diagnostic(diagnostic_name)
+    if diagnostic is not None:
+        representations = {"percentile", "realization"}.intersection(df.columns)
+        if not representations:
+            raise ValueError(
+                f"Diagnostic '{diagnostic_name}' requires ensemble aggregation "
+                "but has no non-null percentile or realization column."
+            )
+        if "percentile" in representations:
+            quantile_check(df)
+        for aggregation in diagnostic.aggregations:
+            df = add_aggregation(
+                df,
+                diagnostic_name,
+                aggregation,
+                transformation=transformation,
+                pre_transform_addition=pre_transform_addition,
+                unique_site_id_keys=unique_site_id_keys,
+            )
+
+    # drop repeated aggregation values
+    # add_aggregation uses groupby(...).transform(...), which adds a column that is repeated for each group
+    df = df.drop_duplicates(get_forecast_key_columns(unique_site_id_keys), keep="first")
+    drop_columns = [
+        column for column in ("percentile", "realization") if column in df.columns
+    ]
+    # we no longer need the ensemble diagnostic source column
+    if diagnostic_name not in features.deterministic_diagnostic_names:
+        drop_columns.append(diagnostic_name)
+    return df.drop(columns=drop_columns).reset_index(drop=True)
+
+
+def finalise_forecast_features(
+    df: pd.DataFrame, features: QRFFeatures
+) -> tuple[pd.DataFrame, list[str]]:
+    """Add time features to reduced diagnostic tables and check model columns."""
+    for time_feature in features.time_features:
+        df = add_time_feature(df, time_feature)
+    missing = [
+        name for name in features.all_feature_column_names if name not in df.columns
+    ]
+    if missing:
+        raise ValueError(
+            f"Features are not present in the forecast DataFrame: {missing}."
+        )
+    return df, features.all_feature_column_names
+
+
 def sanitise_forecast_dataframe(
     df: pd.DataFrame, features: QRFFeatures
 ) -> pd.DataFrame:
@@ -471,7 +662,7 @@ def prep_features_from_config(
     required_columns = [
         *features.diagnostic_names,
         *features.ancillaries,
-        *map(str, features.location_features),
+        *features.location_feature_names,
     ]
     for column in required_columns:
         if column not in df.columns:
@@ -494,7 +685,7 @@ def prep_features_from_config(
     for time_feature in features.time_features:
         df = add_time_feature(df, time_feature)
 
-    return df, features.feature_column_names
+    return df, features.all_feature_column_names
 
 
 def _check_valid_transformation(transformation: str):
@@ -618,6 +809,8 @@ class TrainQuantileRegressionRandomForests(BasePlugin):
         self,
         forecast_df: pd.DataFrame,
         truth_df: pd.DataFrame,
+        *,
+        features_prepared: bool = False,
     ) -> RandomForestQuantileRegressor:
         """Train a quantile regression random forests model.
 
@@ -627,6 +820,8 @@ class TrainQuantileRegressionRandomForests(BasePlugin):
             truth_df:
                 Cube containing the truths. The truths should have the same validity
                 times as the forecasts.
+            features_prepared: Whether diagnostics were already transformed and
+                reduced to one row per forecast key by the input adapter.
 
         References:
             Johnson. (2024). quantile-forest: A Python Package for Quantile
@@ -646,24 +841,30 @@ class TrainQuantileRegressionRandomForests(BasePlugin):
 
         """
         if self.transformation:
-            forecast_df.loc[:, self.target_name] = apply_transformation(
-                forecast_df[self.target_name],
-                self.transformation,
-                self.pre_transform_addition,
-            )
+            if not features_prepared:
+                forecast_df.loc[:, self.target_name] = apply_transformation(
+                    forecast_df[self.target_name],
+                    self.transformation,
+                    self.pre_transform_addition,
+                )
             truth_df.loc[:, "ob_value"] = apply_transformation(
                 truth_df["ob_value"],
                 self.transformation,
                 self.pre_transform_addition,
             )
 
-        forecast_df, feature_column_names = prep_features_from_config(
-            forecast_df,
-            self.features,
-            transformation=self.transformation,
-            pre_transform_addition=self.pre_transform_addition,
-            unique_site_id_keys=self.unique_site_id_keys,
-        )
+        if features_prepared:
+            forecast_df, feature_column_names = finalise_forecast_features(
+                forecast_df, self.features
+            )
+        else:
+            forecast_df, feature_column_names = prep_features_from_config(
+                forecast_df,
+                self.features,
+                transformation=self.transformation,
+                pre_transform_addition=self.pre_transform_addition,
+                unique_site_id_keys=self.unique_site_id_keys,
+            )
         merge_columns = [*self.unique_site_id_keys, "time"]
         _drop_nans_from_forecast_df(
             forecast_df,
@@ -671,7 +872,8 @@ class TrainQuantileRegressionRandomForests(BasePlugin):
             feature_column_names,
             self.valid_forecast_proportion,
         )
-        forecast_df = sanitise_forecast_dataframe(forecast_df, self.features)
+        if not features_prepared:
+            forecast_df = sanitise_forecast_dataframe(forecast_df, self.features)
 
         combined_df = forecast_df.merge(
             truth_df[merge_columns + ["ob_value"]], on=merge_columns, how="inner"
@@ -744,12 +946,16 @@ class ApplyQuantileRegressionRandomForests(PostProcessingPlugin):
         self,
         qrf_model: RandomForestQuantileRegressor,
         forecast_df: pd.DataFrame,
+        *,
+        features_prepared: bool = False,
     ) -> np.ndarray:
         """Apply a quantile regression random forests model.
 
         Args:
             qrf_model: A trained QRF model.
             forecast_df: DataFrame containing the forecast information and features.
+            features_prepared: Whether diagnostics were already transformed and
+                reduced to one row per forecast key by the input adapter.
 
         Returns:
             Calibrated forecast as a numpy array.
@@ -759,6 +965,7 @@ class ApplyQuantileRegressionRandomForests(PostProcessingPlugin):
             # Transform the feature cube data if a transformation is specified.
             if (
                 self.transformation
+                and not features_prepared
                 and {SimpleAggregation.MEAN, SimpleAggregation.STD}.intersection(
                     diagnostic.aggregations
                 )
@@ -771,15 +978,19 @@ class ApplyQuantileRegressionRandomForests(PostProcessingPlugin):
                 )
                 break
 
-        forecast_df, feature_column_names = prep_features_from_config(
-            forecast_df,
-            self.features,
-            transformation=self.transformation,
-            pre_transform_addition=self.pre_transform_addition,
-            unique_site_id_keys=self.unique_site_id_keys,
-        )
-
-        forecast_df = sanitise_forecast_dataframe(forecast_df, self.features)
+        if features_prepared:
+            forecast_df, feature_column_names = finalise_forecast_features(
+                forecast_df, self.features
+            )
+        else:
+            forecast_df, feature_column_names = prep_features_from_config(
+                forecast_df,
+                self.features,
+                transformation=self.transformation,
+                pre_transform_addition=self.pre_transform_addition,
+                unique_site_id_keys=self.unique_site_id_keys,
+            )
+            forecast_df = sanitise_forecast_dataframe(forecast_df, self.features)
         feature_values = np.array(forecast_df[feature_column_names])
         del forecast_df
 

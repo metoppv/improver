@@ -7,6 +7,7 @@
 import itertools
 from datetime import datetime as dt
 from importlib.metadata import version
+from unittest.mock import Mock
 
 import iris
 import joblib
@@ -34,7 +35,9 @@ from improver.calibration.quantile_regression_random_forest import (
     TrainQuantileRegressionRandomForests,
     _check_valid_transformation,
     apply_transformation,
+    normalise_diagnostic_dataframe,
     prep_features_from_config,
+    prepare_diagnostic_features,
     quantile_forest_package_available,
     sanitise_forecast_dataframe,
 )
@@ -50,6 +53,145 @@ LONGITUDE = [0.1, 10.9]
 WMO_ID = ["00001", "00002"]
 
 iris.FUTURE.pandas_ndim = True
+
+
+@pytest.fixture
+def diagnostic_dataframe():
+    """Two forecast cases with two members each, in input rather than key order."""
+    return pd.DataFrame(
+        {
+            "forecast_reference_time": pd.Timestamp("2017-01-01"),
+            "forecast_period": 3600,
+            "wmo_id": ["00002", "00002", "00001", "00001"],
+            "realization": [0, 1, 0, 1],
+            "time": pd.Timestamp("2017-01-01T01:00"),
+            "wind_speed": np.array([2, 6, 4, 8], dtype=np.float32),
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "column", ["forecast_reference_time", "forecast_period", "wmo_id"]
+)
+@pytest.mark.parametrize("invalid", ["missing", "null", "nan"])
+def test_diagnostic_invalid_forecast_keys(diagnostic_dataframe, column, invalid):
+    """Missing and partially null keys fail before grouping can discard rows."""
+    if invalid == "missing":
+        df = diagnostic_dataframe.drop(columns=column)
+        message = "missing forecast key columns"
+    else:
+        df = diagnostic_dataframe.astype({column: object})
+        df.loc[1, column] = None if invalid == "null" else np.nan
+        message = "null forecast keys"
+    with pytest.raises(
+        ValueError, match=f"Diagnostic 'wind_speed'.*{message}.*{column}"
+    ):
+        normalise_diagnostic_dataframe(df, "wind_speed")
+
+
+@pytest.mark.parametrize("representation", ["percentile", "realization", None])
+def test_diagnostic_duplicates_keep_first(diagnostic_dataframe, representation):
+    """Conflicting duplicates keep their first input row, with one warning."""
+    df = diagnostic_dataframe
+    if representation == "percentile":
+        df = df.rename(columns={"realization": "percentile"})
+    elif representation is None:
+        df["realization"] = np.nan
+    extra = df.iloc[[0]].copy()
+    extra["wind_speed"] = 100
+    df = pd.concat([df, extra, extra], ignore_index=True)
+    expected_count = 4 if representation is None else 2
+    with pytest.warns(
+        UserWarning, match=rf"wind_speed.*count: {expected_count}\b"
+    ) as warnings:
+        result = normalise_diagnostic_dataframe(df, "wind_speed")
+    assert len(warnings) == 1
+    expected = [2, 4] if representation is None else [2, 6, 4, 8]
+    np.testing.assert_array_equal(result["wind_speed"], expected)
+    if representation is None:
+        assert "realization" not in result.columns
+
+
+def test_diagnostic_partial_null_representation(diagnostic_dataframe):
+    diagnostic_dataframe.loc[1, "realization"] = np.nan
+    with pytest.raises(ValueError, match="partially null representation"):
+        normalise_diagnostic_dataframe(diagnostic_dataframe, "wind_speed")
+
+
+def test_reduce_diagnostic_before_joining(diagnostic_dataframe):
+    """Duplicate members must not change means, sample stds or member counts."""
+    features = QRFFeatures.from_dict(
+        {"wind_speed": ["mean", "std", "members_above_3", "percentile_50"]}
+    )
+    duplicate = diagnostic_dataframe.iloc[[0]].copy()
+    duplicate["wind_speed"] = 100
+    with pytest.warns(UserWarning, match=r"count: 1\b"):
+        result = prepare_diagnostic_features(
+            pd.concat([diagnostic_dataframe, duplicate], ignore_index=True),
+            "wind_speed",
+            features,
+            "wind_speed",
+        )
+    assert result["wmo_id"].tolist() == ["00002", "00001"]
+    np.testing.assert_allclose(
+        result[features.all_feature_column_names],
+        [[4, np.sqrt(8), 1, 4], [6, np.sqrt(8), 2, 6]],
+    )
+    assert not {"wind_speed", "realization"}.intersection(result.columns)
+
+
+def test_reduce_deterministic_diagnostic(diagnostic_dataframe):
+    """All-null representation columns are removed, without computing statistics."""
+    df = diagnostic_dataframe.copy()
+    df["realization"] = np.nan
+    features = QRFFeatures.from_dict({"wind_speed": ["static"]})
+    with pytest.warns(UserWarning, match=r"count: 2\b"):
+        result = prepare_diagnostic_features(df, "wind_speed", features, "other")
+    assert result["wind_speed"].tolist() == [2, 4]
+    assert "realization" not in result.columns
+
+
+@pytest.mark.parametrize("transformation", [None, "log", "sqrt"])
+@pytest.mark.parametrize(
+    "configured_features",
+    [["mean", "std", "members_above_3", "hour_of_day"], ["static", "hour_of_day"]],
+)
+def test_prepared_features_training_apply_parity(
+    diagnostic_dataframe, transformation, configured_features
+):
+    """The adapters' reduced features are neither reaggregated nor transformed twice."""
+    features = QRFFeatures.from_dict({"wind_speed": configured_features})
+    df = diagnostic_dataframe
+    reduced = prepare_diagnostic_features(
+        df, "wind_speed", features, "wind_speed", transformation, 1
+    )
+    truth = df.drop_duplicates("wmo_id")[["wmo_id", "time"]].copy()
+    truth["ob_value"] = [5.0, 7.0]
+    training_arrays = []
+    for prepared, forecast in [(False, df.copy()), (True, reduced.copy())]:
+        trainer = TrainQuantileRegressionRandomForests(
+            "wind_speed",
+            features,
+            1,
+            transformation=transformation,
+            pre_transform_addition=1,
+        )
+        trainer.fit_qrf = Mock()
+        trainer(forecast, truth.copy(), features_prepared=prepared)
+        training_arrays.append(trainer.fit_qrf.call_args.args)
+    np.testing.assert_allclose(training_arrays[0][0], training_arrays[1][0])
+    np.testing.assert_allclose(training_arrays[0][1], training_arrays[1][1])
+
+    model = Mock()
+    model.predict.return_value = np.ones((2, 1))
+    ApplyQuantileRegressionRandomForests(
+        "wind_speed",
+        features,
+        [0.5],
+        transformation=transformation,
+        pre_transform_addition=1,
+    )(model, reduced, features_prepared=True)
+    np.testing.assert_allclose(model.predict.call_args.args[0], training_arrays[0][0])
 
 
 @pytest.mark.parametrize(
@@ -122,7 +264,7 @@ def test_legacy_static_populates_both_unaggregated_categories():
     assert features.ensemble_diagnostics == (
         EnsembleDiagnostic("air_temperature", (SimpleAggregation.MEAN,)),
     )
-    assert features.feature_column_names == [
+    assert features.all_feature_column_names == [
         "wind_from_direction",
         "air_temperature_mean",
         "distance_to_water",
@@ -1181,11 +1323,23 @@ def test_feature_column_names_preserve_configured_order():
             "air_temperature": ["hour_of_day", "max"],
         }
     )
-    assert features.feature_column_names == [
+    assert features.all_feature_column_names == [
         "wind_speed_at_10m_mean",
         "latitude",
         "wind_speed_at_10m_std",
         "distance_to_water",
         "hour_of_day",
         "air_temperature_max",
+    ]
+    assert features.ensemble_feature_column_names == [
+        "wind_speed_at_10m_mean",
+        "wind_speed_at_10m_std",
+        "air_temperature_max",
+    ]
+    assert features.input_feature_column_names == [
+        "wind_speed_at_10m_mean",
+        "wind_speed_at_10m_std",
+        "air_temperature_max",
+        "latitude",
+        "distance_to_water",
     ]

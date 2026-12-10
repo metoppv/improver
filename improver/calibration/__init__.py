@@ -713,9 +713,10 @@ def add_static_feature_from_cube_to_df(
 def add_feature_from_df_to_df(
     forecast_df: pd.DataFrame,
     feature_df: pd.DataFrame,
-    feature_name: str,
+    feature_name: str | list[str],
     possible_merge_columns: list[str],
     float_decimals: int = 4,
+    validate: Optional[str] = None,
 ):
     """Add a feature to the forecast DataFrame from a second DataFrame based on the
     feature configuration. Columns within possible_merge_columns that are float are
@@ -725,16 +726,18 @@ def add_feature_from_df_to_df(
     Args:
         forecast_df: DataFrame containing the forecast data.
         feature_df: DataFrame containing the feature data.
-        feature_name: Name of the feature to be added.
+        feature_name: Name or names of the features to be added in a single join.
         possible_merge_columns: List of column names that can be used to merge
             the feature DataFrame to the forecast DataFrame.
         float_decimals: Number of decimal places to round float columns to
             before merging. Default is 4, which corresponds to rounding to
             0.0001.
+        validate: Optional pandas merge cardinality check, e.g. "one_to_one".
     Returns:
         DataFrame with additional feature added.
     """
     merge_columns = [col for col in possible_merge_columns if col in feature_df.columns]
+    feature_names = [feature_name] if isinstance(feature_name, str) else feature_name
 
     # Select the required DataFrame subset using the merge_columns and dtypes.
     # Columns with any NaNs can not be converted to integers, and therefore are left
@@ -754,9 +757,10 @@ def add_feature_from_df_to_df(
     forecast_df[float_cols] = np.round(forecast_df[float_cols] * multiplier).astype(int)
 
     forecast_df = forecast_df.merge(
-        feature_df[merge_columns + [feature_name]],
+        feature_df[merge_columns + feature_names],
         on=merge_columns,
         how="left",
+        validate=validate,
     )
     # Revert float columns to original dtypes and scale back to original values.
     for col, dtype in zip(float_cols, original_dtypes):
