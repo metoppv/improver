@@ -17,7 +17,8 @@ The method uses information describing the unresolved terrain together with the
 forecast wind profile to estimate the terrain-induced wind-speed perturbation.
 At a high level, the workflow is::
 
-    describe the unresolved terrain
+    select the donor grid point
+        -> describe the unresolved terrain
         -> describe the wind profile
         -> calculate the expected terrain effect
         -> apply the correction
@@ -31,17 +32,31 @@ multiplicative speed-up factor.
 Method Overview
 ===============
 
-1. Describe the unresolved terrain
+1. Select the donor grid point
+------------------------------
+
+The model orography at a grid point may be a poor representation of the true
+terrain there. For each grid point, the candidates are the point itself and its
+north, south, east and west neighbours. The donor is the candidate whose model
+orography is closest to the unsmoothed orography of the grid point. Ties
+resolve to the grid point itself.
+
+The orography standard deviation, silhouette roughness, model orography and
+effective roughness length used below are those of the donor. The higher-level 
+wind profile is that of the grid point itself.
+
+2. Describe the unresolved terrain
 ----------------------------------
 
 The unresolved-terrain height is calculated at each grid point as:
 
 .. math::
 
-   \Delta h = h_{\mathrm{unsmoothed}} - h_{\mathrm{model}}.
+   \Delta h = h_{\mathrm{unsmoothed}} - h_{\mathrm{model,donor}}.
 
 This difference describes how much higher or lower the true (e.g. unsmoothed)
-terrain is than the terrain represented by the NWP model.
+terrain at the grid point is than the terrain represented by the donor in the
+NWP model.
 
 The horizontal scale of the unresolved terrain must also be estimated. The
 same terrain-height difference spread across a broad hill will affect the flow
@@ -75,7 +90,7 @@ The unresolved-orography height and characteristic wavenumber together describe
 the amplitude and horizontal scale of the terrain not represented by the
 model.
 
-2. Describe the model wind profile
+3. Describe the model wind profile
 ----------------------------------
 
 The model provides wind speeds at a series of heights above ground level. At
@@ -90,7 +105,7 @@ profile. If target output heights are requested, it interpolates wind speeds
 from the model levels onto those heights. It does not extrapolate beyond the
 input height range.
 
-3. Calculate a reference wind speed
+4. Calculate a reference wind speed
 -----------------------------------
 
 The terrain effect depends on the strength of the wind flowing over it. A
@@ -98,19 +113,20 @@ representative background wind is therefore required to scale the terrain
 response.
 
 For each grid point, the reference height is calculated from the characteristic
-terrain wavenumber:
+terrain wavenumber of the donor:
 
 .. math::
 
    z_s = \frac{1}{k}.
 
-The PCHIP spline is evaluated at this height to obtain the reference wind
-speed. Broad terrain features have smaller wavenumbers and therefore larger
+The grid point's PCHIP spline is evaluated at this height to obtain the
+reference wind speed, which is then adjusted for roughness as described in the
+next section. Broad terrain features have smaller wavenumbers and therefore larger
 reference heights; short-scale terrain features have larger wavenumbers and
 lower reference heights. The reference wind represents the model wind at the
 height scale associated with the unresolved terrain.
 
-4. Estimate an effective roughness length
+5. Estimate an effective roughness length
 -----------------------------------------
 
 The flow-over-terrain calculation requires an estimate of aerodynamic
@@ -131,9 +147,26 @@ where :math:`U(z)` is wind speed at height :math:`z`, :math:`u_*` is friction ve
 length.
 
 This is different to the legacy system, which needed an explicitly provided
-roughness-length ancillary. 
+roughness-length ancillary.
 
-5. Calculate the terrain effect
+The wind profile of the grid point is then adjusted so that its near-surface
+shear corresponds to the donor's effective roughness length
+:math:`z_{0,\mathrm{donor}}`, rather than its own :math:`z_{0,\mathrm{native}}`.
+With the neutral profile shape normalised to 1 at 300 m,
+
+.. math::
+
+   R(z, z_0) = \frac{\ln(1 + z/z_0)}{\ln(1 + 300/z_0)},
+   \qquad
+   U_{\mathrm{background}}(z) = U_{\mathrm{PCHIP}}(z)\,
+       \frac{R(z, z_{0,\mathrm{donor}})}{R(z, z_{0,\mathrm{native}})},
+
+where heights above 300 m are treated as 300 m. Wind speeds at and above 300 m
+are therefore unchanged, and the adjustment is the identity when the donor is
+the grid point itself. The same adjustment is applied to the reference wind
+speed, evaluated at :math:`\min(z_s, 300\,\mathrm{m})`.
+
+6. Calculate the terrain effect
 --------------------------------
 
 The flow-over-terrain calculation combines unresolved-orography height,
@@ -152,7 +185,7 @@ is:
 where :math:`F(z)` is the inner-layer response. The perturbation describes the
 expected wind-speed change due to terrain unresolved by the NWP model.
 
-6. Apply the correction
+7. Apply the correction
 -----------------------
 
 The perturbation is expressed relative to the background wind to produce a
@@ -161,15 +194,15 @@ multiplicative correction factor:
 .. math::
 
    f(z) = \operatorname{clip}\!\left(
-       \frac{\Delta U(z)}{U_{\mathrm{background}}(z)}, 0, 1
+       \frac{\Delta U(z)}{U_{\mathrm{background}}(z)}, -1, 1
    \right),
    \qquad
    U_{\mathrm{corrected}}(z) =
        U_{\mathrm{background}}(z)\,[1 + f(z)].
 
-The correction factor is therefore between 1 and 2. Negative perturbations are
-clipped to zero, so this implementation applies speed-ups only; it does not
-apply terrain-induced slow-downs. Invalid ancillary values receive a neutral
+The correction factor is therefore between 0 and 2. It exceeds 1 where the
+unsmoothed terrain is higher than the donor's model terrain and is below 1
+where it is lower. Invalid ancillary values receive a neutral
 correction factor of 1, while masked target winds remain masked.
 
 Corrected winds are returned on either the original forecast height levels or
@@ -181,10 +214,7 @@ Input Requirements
 Wind forecast:
 
 * Height coordinates must be in metres above ground level.
-* At least two height levels must lie strictly above 0 m and at or below 300 m
-   for roughness-length fitting. A level at exactly 0 m is not required and is
-   excluded from fitting.
-* The input profile must extend to at least 300 m above ground level.
+* At least two height levels must lie strictly above 0 m and at or below 300 m for roughness-length fitting.
 * Ensemble forecasts are supported; each realization is processed independently.
 
 Orography ancillaries:
