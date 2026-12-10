@@ -36,6 +36,11 @@ def process(
     Two sources of input data must be provided: historical forecasts and
     historical truth data (to use in calibration). The model is output as a pickle file.
 
+    Each diagnostic is reduced independently to one feature row per forecast key
+    before joining diagnostics. Duplicate forecast/member keys keep their first input
+    row with a warning. Forecast keys are validated after Parquet filtering. Diagnostics
+    may use different member sets; their available members are aggregated independently.
+
     Args:
         file_paths (cli.inputpaths):
             A list of input paths (in any order) containing:
@@ -138,7 +143,7 @@ def process(
         PrepareAndTrainQRF,
     )
 
-    forecast_df, truth_df, cube_inputs = LoadForTrainQRF(
+    loader = LoadForTrainQRF(
         experiments=experiments,
         feature_config=feature_config,
         parquet_diagnostic_names=parquet_diagnostic_names,
@@ -147,7 +152,10 @@ def process(
         cycletime=cycletime,
         training_length=training_length,
         unique_site_id_keys=unique_site_id_keys,
-    )(file_paths)
+        transformation=transformation,
+        pre_transform_addition=pre_transform_addition,
+    )
+    forecast_df, truth_df, cube_inputs = loader(file_paths)
     if forecast_df is None or truth_df is None or cube_inputs is None:
         return None
 
@@ -157,7 +165,7 @@ def process(
         qrf_kwargs["max_features"] = max_features
     result = PrepareAndTrainQRF(
         feature_config=feature_config,
-        target_cf_name=cf_names[0],
+        target_cf_name=loader.calibration_target_name,
         n_estimators=n_estimators,
         max_depth=max_depth,
         max_samples=max_samples,
@@ -166,7 +174,7 @@ def process(
         pre_transform_addition=pre_transform_addition,
         unique_site_id_keys=unique_site_id_keys,
         **qrf_kwargs,
-    )(forecast_df, truth_df, cube_inputs)
+    )(forecast_df, truth_df, cube_inputs, features_prepared=True)
     if result == (None, None, None):
         return None
 

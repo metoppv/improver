@@ -16,9 +16,16 @@ from iris.cube import Cube, CubeList
 from iris.pandas import as_data_frame
 
 from improver import PostProcessingPlugin
-from improver.calibration import add_static_feature_from_cube_to_df, add_warning_comment
+from improver.calibration import (
+    add_feature_from_df_to_df,
+    add_static_feature_from_cube_to_df,
+    add_warning_comment,
+)
 from improver.calibration.quantile_regression_random_forest import (
     ApplyQuantileRegressionRandomForests,
+    QRFFeatures,
+    get_forecast_key_columns,
+    prepare_diagnostic_features,
     quantile_forest_package_available,
 )
 from improver.ensemble_copula_coupling.utilities import choose_set_of_percentiles
@@ -90,7 +97,7 @@ class PrepareAndApplyQRF(PostProcessingPlugin):
                 forecast. If not provided, no maximum difference check will be applied.
                 If provided, must be a non-negative float. Defaults to None.
         """
-        self.feature_config = feature_config
+        self.features = QRFFeatures.from_dict(feature_config)
         self.target_cf_name = target_cf_name
         self.unique_site_id_keys = unique_site_id_keys
         self.cycletime = cycletime
@@ -155,17 +162,21 @@ class PrepareAndApplyQRF(PostProcessingPlugin):
             forecast_cube = add_warning_comment(forecast_cube)
             return None, forecast_cube
 
-        if len(cube_inputs) < len(self.feature_config.keys()):
+        required_cube_names = {
+            *self.features.diagnostic_names,
+            *self.features.ancillaries,
+        }
+        if len(cube_inputs) < len(required_cube_names):
             msg = (
                 "The number of cubes loaded is fewer than the number of features "
                 "expected. The number of cubes loaded was: "
                 f"{len(cube_inputs)}. The number of features expected was: "
-                f"{len(self.feature_config.keys())}."
+                f"{len(required_cube_names)}."
             )
             raise ValueError(msg)
 
         # If target diagnostic not a feature in the training then remove.
-        if self.target_cf_name not in self.feature_config.keys():
+        if self.target_cf_name not in required_cube_names:
             cube_inputs.remove(forecast_cube)
 
         representations = []
@@ -247,37 +258,73 @@ class PrepareAndApplyQRF(PostProcessingPlugin):
                     )
         return cube_inputs
 
-    def _cube_to_dataframe(self, cube_inputs: CubeList) -> pd.DataFrame:
-        """Convert cube inputs to a pandas DataFrame.
+    def _cube_to_dataframe(
+        self,
+        cube_inputs: CubeList,
+        forecast_cube: Optional[Cube] = None,
+        transformation: Optional[str] = None,
+        pre_transform_addition: float = 0,
+    ) -> pd.DataFrame:
+        """Reduce forecast diagnostics independently, then join on forecast keys.
+
+        The target forecast supplies the row order and metadata even when it is
+        not a predictor. Ancillary cubes are joined by site without aggregation.
 
         Args:
             cube_inputs: List of cubes containing the features and the forecast to be
                 calibrated.
+            forecast_cube: Target forecast, including when it is not a predictor.
+            transformation: Transformation applied to target values before reduction.
+            pre_transform_addition: Addition applied before the transformation.
         Returns:
-            DataFrame containing the data from the cubes, with auxiliary coordinates
-            included as columns.
+            DataFrame containing one feature row per target forecast key.
         """
-        # Convert the first cube to a DataFrame.
-        df = as_data_frame(cube_inputs[0], add_aux_coords=True)
-        df.reset_index(inplace=True)
+        if forecast_cube is None:
+            forecast_cube = cube_inputs[0]
 
-        possible_columns = [
-            *self.unique_site_id_keys,
-            "time",
-            "forecast_reference_time",
-            "forecast_period",
-            "percentile",
-            "realization",
-        ]
-
-        # Iteratively convert remaining cubes to DataFrame and merge.
-        for cube in cube_inputs[1:]:
-            df = add_static_feature_from_cube_to_df(
-                df,
-                cube,
+        def diagnostic_features(cube: Cube) -> pd.DataFrame:
+            diagnostic_df = as_data_frame(cube, add_aux_coords=True).reset_index()
+            return prepare_diagnostic_features(
+                diagnostic_df,
                 cube.name(),
-                possible_columns,
+                self.features,
+                calibration_target_name=self.target_cf_name,
+                transformation=transformation,
+                pre_transform_addition=pre_transform_addition,
+                unique_site_id_keys=self.unique_site_id_keys,
             )
+
+        df = diagnostic_features(forecast_cube)
+        forecast_key_columns = get_forecast_key_columns(self.unique_site_id_keys)
+        for cube in cube_inputs:
+            if cube is forecast_cube:
+                continue
+            is_diagnostic = any(
+                cube.coords(coord)
+                for coord in (
+                    "forecast_reference_time",
+                    "forecast_period",
+                    "percentile",
+                    "realization",
+                    "time",
+                )
+            )
+            if is_diagnostic:
+                feature_df = diagnostic_features(cube)
+                feature_columns = [
+                    column for column in feature_df.columns if column not in df.columns
+                ]
+                df = add_feature_from_df_to_df(
+                    df,
+                    feature_df,
+                    feature_columns,
+                    forecast_key_columns,
+                    validate="one_to_one",
+                )
+            else:
+                df = add_static_feature_from_cube_to_df(
+                    df, cube, cube.name(), self.unique_site_id_keys
+                )
 
         for column in ["forecast_reference_time", "time"]:
             df[column] = df[column].apply(lambda x: x._to_real_datetime())
@@ -335,19 +382,26 @@ class PrepareAndApplyQRF(PostProcessingPlugin):
         elif forecast_cube.coords("percentile"):
             quantile_list = (forecast_cube.coord("percentile").points / 100.0).tolist()
 
+        if not any(cube is forecast_cube for cube in cube_inputs):
+            cube_inputs = CubeList([forecast_cube, *cube_inputs])
         cube_inputs = self._update_forecast_reference_time_and_period(cube_inputs)
 
-        df = self._cube_to_dataframe(cube_inputs)
+        df = self._cube_to_dataframe(
+            cube_inputs,
+            forecast_cube=forecast_cube,
+            transformation=transformation,
+            pre_transform_addition=pre_transform_addition,
+        )
         del cube_inputs
 
         calibrated_forecast = ApplyQuantileRegressionRandomForests(
             target_name=self.target_cf_name,
-            feature_config=self.feature_config,
+            features=self.features,
             quantiles=quantile_list,
             transformation=transformation,
             pre_transform_addition=pre_transform_addition,
             unique_site_id_keys=self.unique_site_id_keys,
-        )(qrf_model, df)
+        )(qrf_model, df, features_prepared=True)
         del df
 
         output_cube.data = np.broadcast_to(calibrated_forecast.T, output_cube.shape)

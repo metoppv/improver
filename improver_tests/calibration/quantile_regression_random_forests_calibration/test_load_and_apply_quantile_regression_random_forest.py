@@ -4,6 +4,8 @@
 # See LICENSE in the root of the repository for full licensing details.
 """Unit tests for the PrepareAndApplyQRF plugin."""
 
+from unittest.mock import Mock
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -13,6 +15,7 @@ from iris.cube import Cube, CubeList
 from improver.calibration.load_and_apply_quantile_regression_random_forest import (
     PrepareAndApplyQRF,
 )
+from improver.calibration.quantile_regression_random_forest import QRFFeatures
 from improver.ensemble_copula_coupling.ensemble_copula_coupling import (
     RebadgeRealizationsAsPercentiles,
 )
@@ -221,6 +224,75 @@ def set_up_for_expected(
     )
 
 
+@pytest.mark.parametrize("representation", ["realization", "percentile"])
+@pytest.mark.parametrize("target_is_predictor", [True, False])
+def test_cube_diagnostics_reduce_before_joining(representation, target_is_predictor):
+    """Cube diagnostics use their own members and retain target row order."""
+    target = _create_forecasts(
+        "20170103T0000Z",
+        "20170103T1200Z",
+        np.array([2, 6, 100]),
+        return_cube=True,
+    )
+    target.remove_coord("realization")
+    members = (
+        [0, 1, 0] if representation == "realization" else [100 / 3, 200 / 3, 100 / 3]
+    )
+    target.add_aux_coord(
+        AuxCoord(members, long_name=representation, units="1"), data_dims=0
+    )
+    dynamic = _create_forecasts(
+        "20170103T0000Z",
+        "20170103T1200Z",
+        np.array([3, 5, 7, 9]),
+        representation=representation,
+        return_cube=True,
+    )
+    dynamic.rename("air_temperature")
+    config = {
+        "air_temperature": ["mean", "members_above_6"],
+        "distance_to_water": ["static"],
+    }
+    cubes = CubeList([dynamic, _create_ancil_file(return_cube=True)])
+    if target_is_predictor:
+        config["wind_speed_at_10m"] = ["mean", "std"]
+        cubes.insert(0, target)
+    plugin = PrepareAndApplyQRF(config, "wind_speed_at_10m")
+    with pytest.warns(UserWarning, match=r"wind_speed_at_10m.*count: 2\b"):
+        result = plugin._cube_to_dataframe(cubes, forecast_cube=target)
+    assert len(result) == 2
+    assert result["wmo_id"].tolist() == ["00001", "00002"]
+    np.testing.assert_allclose(result["air_temperature_mean"], [6, 8])
+    np.testing.assert_allclose(result["air_temperature_members_above_6"], [2, 3])
+    assert "distance_to_water" in result.columns
+    assert not {representation, "wind_speed_at_10m"}.intersection(result.columns)
+    if target_is_predictor:
+        np.testing.assert_allclose(result["wind_speed_at_10m_mean"], [4, 6])
+        np.testing.assert_allclose(result["wind_speed_at_10m_std"], np.sqrt(8))
+
+
+def test_nonpredictor_target_is_rebadged_for_case_alignment():
+    """A target used only for forecast metadata must receive the same cycle override."""
+    target = _create_forecasts(
+        "20170103T0000Z", "20170103T1200Z", np.array([2, 4]), return_cube=True
+    )
+    dynamic = _create_forecasts(
+        "20170102T0000Z", "20170103T1200Z", np.array([2, 6, 10]), return_cube=True
+    )
+    dynamic.rename("air_temperature")
+    model = Mock()
+    model.predict.return_value = np.array([[1.0, 2.0], [3.0, 4.0]])
+    result = PrepareAndApplyQRF(
+        {"air_temperature": ["mean"]},
+        "wind_speed_at_10m",
+        cycletime="20170104T0000Z",
+        forecast_period=3600,
+    )(CubeList([target, dynamic]), (model, None, 0))
+    np.testing.assert_allclose(model.predict.call_args.args[0], [[6], [8]])
+    np.testing.assert_allclose(result.data, [[1, 3], [2, 4]])
+    assert result.shape == target.shape
+
+
 # Disable ruff formatting to keep the parameter combinations aligned for readability.
 # fmt: off
 @pytest.mark.parametrize("percentile_input", [True, False])
@@ -281,17 +353,9 @@ def test_prepare_and_apply_qrf(
         include_dynamic, include_static, include_nans, include_latlon_nans,
         percentile_input, site_id, quantiles)
 
-    if include_nans and include_latlon_nans and site_id == ["latitude", "longitude", "altitude"]:
-        # An exception is raised where there are NaNs in the input data (first site)
-        # and there are NaNs in the latitude and longitude (second site), and the
-        # site_id is based on lat/lon/altitude. In this case, the second site
-        # (the second row in the DataFrame) will be ignored when computing the mean
-        # feature when lat/lon/alt are used as the site_id. This means that only the
-        # first row remains (which has a NaN in the input data), and therefore all
-        # values available to compute the mean are NaN. The result is computing the
-        # mean is therefore NaN and an exception being raised.
+    if include_latlon_nans and site_id == ["latitude", "longitude", "altitude"]:
         with pytest.raises(
-            ValueError, match="All computed values for feature"):
+            ValueError, match="null forecast keys.*latitude.*longitude"):
             PrepareAndApplyQRF(
                 feature_config,
                 "wind_speed_at_10m",
@@ -540,6 +604,20 @@ def test_missing_target_feature(set_up_for_unexpected):
             qrf_descriptors=qrf_descriptors,
         )
 
+@pytest.mark.parametrize("target_is_predictor", [True, False])
+def test_get_inputs_ignores_time_location_only_variables(target_is_predictor):
+    config = {"unused_diagnostic": ["latitude", "hour_of_day"]}
+    if target_is_predictor:
+        config["wind_speed_at_10m"] = ["mean"]
+    plugin = PrepareAndApplyQRF(config, "wind_speed_at_10m")
+    cube = _create_forecasts(
+        "20170103T0000Z", "20170103T1200Z", np.array([1, 2, 3]), return_cube=True
+    )
+    inputs, target = plugin._get_inputs(CubeList([cube]), qrf_model=object())
+    assert target is cube
+    assert len(inputs) == int(target_is_predictor)
+
+
 def test_missing_static_feature(set_up_for_unexpected):
     """Test PrepareAndApplyQRF plugin behaviour when a static feature is missing."""
     (
@@ -557,7 +635,7 @@ def test_missing_static_feature(set_up_for_unexpected):
         "wind_speed_at_10m": ["mean", "std"],
         "distance_to_water": ["static"],
     }
-    plugin.feature_config = feature_config
+    plugin.features = QRFFeatures.from_dict(feature_config)
     with pytest.raises(ValueError, match="The number of cubes loaded."):
         plugin(CubeList([forecast_cube]), qrf_descriptors=qrf_descriptors)
 
@@ -580,7 +658,7 @@ def test_unused_static_feature(set_up_for_unexpected):
     feature_config = {
         "wind_speed_at_10m": ["mean", "std", "latitude", "longitude"],
     }
-    plugin.feature_config = feature_config
+    plugin.features = QRFFeatures.from_dict(feature_config)
     result = plugin(CubeList([forecast_cube, ancil_cube]), qrf_descriptors=qrf_descriptors)
     assert isinstance(result, Cube)
     assert result.name() == "wind_speed_at_10m"
@@ -605,7 +683,7 @@ def test_missing_dynamic_feature(set_up_for_unexpected):
         "wind_speed_at_10m": ["mean", "std"],
         "air_temperature": ["mean", "std"],
     }
-    plugin.feature_config = feature_config
+    plugin.features = QRFFeatures.from_dict(feature_config)
     with pytest.raises(ValueError, match="The number of cubes loaded."):
         plugin(CubeList([forecast_cube]), qrf_descriptors=qrf_descriptors)
 
@@ -628,7 +706,7 @@ def test_nonmatching_representation(set_up_for_unexpected):
         "wind_speed_at_10m": ["mean", "std", "latitude", "longitude"],
         "air_temperature": ["mean", "std"],
     }
-    plugin.feature_config = feature_config
+    plugin.features = QRFFeatures.from_dict(feature_config)
     dynamic_cube = _create_forecasts(
         "20170103T0000Z",
         "20170103T1200Z",

@@ -17,6 +17,7 @@ import pytest
 from iris.cube import CubeList
 
 from improver.calibration import (
+    CalibrationSchemas,
     add_feature_from_df_to_df,
     add_static_feature_from_cube_to_df,
     add_warning_comment,
@@ -42,6 +43,108 @@ from improver_tests import ImproverTest
 pyarrow_installed = True
 if not importlib.util.find_spec("pyarrow"):
     pyarrow_installed = False
+
+
+@pytest.mark.skipif(not pyarrow_installed, reason="pyarrow not installed")
+@pytest.mark.parametrize(
+    "representation",
+    ["percentile", "realization", "all_null_percentile"],
+)
+def test_calibration_forecast_schema_matches_parquet_representation(
+    tmp_path, representation
+):
+    """Test that the forecast schema includes the representation in the files."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    fields = {"forecast": pa.array([1.0], type=pa.float32())}
+    if representation in ("percentile", "all_null_percentile"):
+        percentile_values = [50.0] if representation == "percentile" else [None]
+        fields["percentile"] = pa.array(percentile_values, type=pa.float64())
+    elif representation == "realization":
+        fields["realization"] = pa.array([0], type=pa.int64())
+    path = tmp_path / "forecast.parquet"
+    pq.write_table(pa.table(fields), path)
+
+    schema = CalibrationSchemas.forecast_schema([path])
+
+    assert ("percentile" in schema.names) == (
+        representation in ("percentile", "all_null_percentile")
+    )
+    assert ("realization" in schema.names) == (representation == "realization")
+    assert "forecast" in schema.names
+
+
+@pytest.mark.skipif(not pyarrow_installed, reason="pyarrow not installed")
+def test_calibration_forecast_schema_rejects_missing_representation(tmp_path):
+    """Test that a file without either representation field is rejected."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    path = tmp_path / "forecast.parquet"
+    pq.write_table(
+        pa.table({"forecast": pa.array([1.0], type=pa.float32())}),
+        path,
+    )
+
+    with pytest.raises(ValueError, match="neither 'percentile' nor 'realization'"):
+        CalibrationSchemas.forecast_schema([path])
+
+
+@pytest.mark.skipif(not pyarrow_installed, reason="pyarrow not installed")
+def test_calibration_forecast_schema_uses_first_representation_found(tmp_path):
+    """Test schema lookup skips missing representation fields, then stops."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    no_representation_path = tmp_path / "no_representation.parquet"
+    percentile_path = tmp_path / "percentile.parquet"
+    realization_path = tmp_path / "realization.parquet"
+    pq.write_table(
+        pa.table({"forecast": pa.array([1.0], type=pa.float32())}),
+        no_representation_path,
+    )
+    pq.write_table(
+        pa.table({"percentile": pa.array([50.0], type=pa.float64())}),
+        percentile_path,
+    )
+    pq.write_table(
+        pa.table({"realization": pa.array([0], type=pa.int64())}),
+        realization_path,
+    )
+
+    schema = CalibrationSchemas.forecast_schema(
+        [no_representation_path, percentile_path, realization_path]
+    )
+
+    assert "percentile" in schema.names
+    assert "realization" not in schema.names
+
+
+@pytest.mark.skipif(not pyarrow_installed, reason="pyarrow not installed")
+def test_calibration_forecast_schema_prefers_percentile_when_both_are_present(
+    tmp_path,
+):
+    """Test that percentile takes precedence when one file contains both fields."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    path = tmp_path / "forecast.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "forecast": pa.array([1.0], type=pa.float32()),
+                "percentile": pa.array([50.0], type=pa.float64()),
+                "realization": pa.array([0], type=pa.int64()),
+            }
+        ),
+        path,
+    )
+
+    schema = CalibrationSchemas.forecast_schema([path])
+
+    assert "percentile" in schema.names
+    assert "realization" not in schema.names
 
 
 class Test_split_forecasts_and_truth(unittest.TestCase):
@@ -1498,6 +1601,38 @@ def test_add_feature_from_df_to_df(
             )
         else:
             np.array_equal(result_df[merge_column], data_df[merge_column])
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_add_multiple_features_with_rounded_unique_keys(duplicate):
+    """Batch feature joins retain float-key tolerance and validate cardinality."""
+    forecast = pd.DataFrame({"latitude": [51.0, 52.0]})
+    features = pd.DataFrame(
+        {
+            "latitude": [52.00001, 51.00001],
+            "wind_mean": [20.0, 10.0],
+            "wind_std": [2.0, 1.0],
+        }
+    )
+    if duplicate:
+        features = pd.concat([features, features.iloc[[1]]], ignore_index=True)
+        with pytest.raises(pd.errors.MergeError, match="not a one-to-one merge"):
+            add_feature_from_df_to_df(
+                forecast,
+                features,
+                ["wind_mean", "wind_std"],
+                ["latitude"],
+                validate="one_to_one",
+            )
+    else:
+        result = add_feature_from_df_to_df(
+            forecast,
+            features,
+            ["wind_mean", "wind_std"],
+            ["latitude"],
+            validate="one_to_one",
+        )
+        np.testing.assert_allclose(result, [[51, 10, 1], [52, 20, 2]])
 
 
 if __name__ == "__main__":
