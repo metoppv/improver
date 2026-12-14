@@ -358,7 +358,11 @@ def add_aggregation(
                 threshold, transformation, pre_transform_addition
             )
 
-    groupby_cols = ["forecast_reference_time", "forecast_period", *unique_site_id_keys]
+    groupby_cols = [
+        *unique_site_id_keys,
+        "forecast_reference_time",
+        "forecast_period",
+    ]
     column_name = f"{variable_name}_{aggregation}"
     df[column_name] = aggregation.apply(
         df.groupby(groupby_cols)[variable_name],
