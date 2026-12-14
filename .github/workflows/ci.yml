@@ -280,4 +280,4 @@ jobs:
           fetch-depth: 0
 
       - name: Check CONTRIBUTING.md
-        uses: cylc/release-actions/check-shortlog@v1
+        uses: cylc/release-actions/check-shortlog@v2
