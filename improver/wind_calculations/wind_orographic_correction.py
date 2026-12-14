@@ -65,7 +65,7 @@ class _TerrainDescriptionMethods:
         unsmoothed_orography: np.ndarray,
         model_orography: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Select the grid point whose terrain best represents each grid point.
+        """Select the model_orography grid point whose terrain best represents each unsmoothed_orography grid point.
 
         For each grid point, the candidates are the point itself and its four
         immediate neighbours. The donor is the candidate whose model orography
