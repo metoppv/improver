@@ -430,8 +430,8 @@ def test_process_preserves_masked_target_winds_in_output(
     )
 
 
-def test_process_combines_target_winds_with_speed_up_factor(monkeypatch):
-    """Process should multiply interpolated target winds by the speed-up factor."""
+def test_process_combines_target_winds_with_correction_factor(monkeypatch):
+    """Multiply interpolated target winds by the correction factor."""
     shape = (2, 2)
     plugin = _make_plugin(
         shape=shape,
@@ -443,7 +443,7 @@ def test_process_combines_target_winds_with_speed_up_factor(monkeypatch):
         values_at_heights=np.array([2.0, 4.0, 6.0, 8.0], dtype=np.float32),
     )
 
-    mocked_speed_up = np.array(
+    mocked_correction_factor = np.array(
         [
             [[2.0, 1.0], [0.5, 1.0]],
             [[1.5, 0.5], [1.0, 2.0]],
@@ -451,15 +451,14 @@ def test_process_combines_target_winds_with_speed_up_factor(monkeypatch):
         dtype=np.float32,
     )
 
-    def _fake_speed_up_factor(*_args, **_kwargs):
-        """Return a fixed speed-up factor so the process-level multiplication can be
-        asserted."""
-        return mocked_speed_up
+    def _fake_correction_factor(*_args, **_kwargs):
+        """Return a fixed correction factor for checking the multiplication."""
+        return mocked_correction_factor
 
     monkeypatch.setattr(
         wind_orographic_correction.OrographicWindCorrection,
         "_calculate_speed_up_factor",
-        staticmethod(_fake_speed_up_factor),
+        staticmethod(_fake_correction_factor),
     )
 
     result = plugin.process(wind, target_height_levels=[15.0, 25.0])
@@ -471,7 +470,7 @@ def test_process_combines_target_winds_with_speed_up_factor(monkeypatch):
         ],
         axis=0,
     )
-    expected = target_winds * mocked_speed_up
+    expected = target_winds * mocked_correction_factor
 
     np.testing.assert_allclose(result.data, expected)
 
@@ -956,7 +955,7 @@ def test_evaluate_spline_at_reference_heights_handles_top_boundary():
 
 
 def _make_speed_up_inputs():
-    """Return a standard set of inputs for testing the speed-up-factor calculation."""
+    """Return standard inputs for testing the wind-speed correction factor."""
     return {
         "characteristic_wavenumber": np.full((2, 2), 0.01, dtype=float),
         "unresolved_orography_height": np.full((2, 2), 20.0, dtype=float),
@@ -1023,7 +1022,7 @@ def test_calculate_speed_up_factor_validates_target_heights(
     target_heights,
     error_match,
 ):
-    """Speed-up calculation should reject invalid target-height inputs."""
+    """Correction-factor calculation should reject invalid target-height inputs."""
     inputs = _make_speed_up_inputs()
 
     with pytest.raises(ValueError, match=error_match):
@@ -1070,7 +1069,7 @@ def test_calculate_speed_up_factor_returns_unity_for_zero_unresolved_orography()
 
 
 def test_calculate_speed_up_factor_matches_expected_numeric_solution():
-    """Speed-up factor should satisfy independent scalar checkpoints."""
+    """Correction factor should satisfy independent scalar checkpoints."""
     characteristic_wavenumber = np.array([[0.01]], dtype=float)
     unresolved_orography_height = np.array([[20.0]], dtype=float)
     target_heights = np.array([10.0, 100.0], dtype=float)
@@ -1138,7 +1137,7 @@ def test_lower_terrain_slows_the_wind():
 @pytest.mark.parametrize(
     "true_height, expected_column",
     [
-        pytest.param(145.0, 1, id="neighbour-is-closer"),
+        pytest.param(145.0, 1, id="immediate-neighbour-is-closer"),
         pytest.param(125.0, 0, id="equally-close-keep-own-point"),
     ],
 )

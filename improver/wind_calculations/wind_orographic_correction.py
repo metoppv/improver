@@ -67,9 +67,9 @@ class _TerrainDescriptionMethods:
     ) -> tuple[np.ndarray, np.ndarray]:
         """Select the grid point whose terrain best represents each grid point.
 
-        For each grid point, the candidates are the point itself and its north,
-        south, east and west neighbours. The donor is the candidate whose model
-        orography is closest to the unsmoothed orography of the grid point.
+        For each grid point, the candidates are the point itself and its four
+        immediate neighbours. The donor is the candidate whose model orography
+        is closest to the unsmoothed orography of the grid point.
         Ties, and points where no candidate is valid, resolve to the grid point
         itself. Neighbours beyond the grid edge are not candidates.
 
@@ -995,7 +995,7 @@ class _TerrainResponseMethods:
         reference_wind_speed: np.ndarray,
         roughness_length: np.ndarray,
     ) -> np.ndarray:
-        """Calculate the expected terrain effect and express it as a speed-up factor.
+        """Calculate the expected terrain effect as a wind-speed correction factor.
 
         Combine terrain height and horizontal scale, reference wind, roughness
         length, and target heights using the flow-over-terrain calculation based
@@ -1004,9 +1004,9 @@ class _TerrainResponseMethods:
         friction.
 
         Express the resulting wind-speed perturbation relative to the background
-        wind to produce a speed-up factor:
+        wind to produce a correction factor:
 
-            corrected wind = background wind * speed-up factor
+            corrected wind = background wind * correction factor
 
         Factors above 1 increase wind speed and factors below 1 reduce it. The
         perturbation is limited to the range -1 to 1, so the factor lies between
@@ -1164,8 +1164,8 @@ class _TerrainResponseMethods:
             * terrain_amplitude_field
         )
 
-        # Scale the terrain perturbation by the local background wind so the
-        # resulting correction is expressed as a fractional speed-up.
+        # Scale the terrain perturbation by the local background wind to express
+        # the resulting correction as a fractional wind-speed change.
         fractional_perturbation_per_height = np.divide(
             wind_speed_perturbation_per_height,
             target_wind_speeds,
@@ -1209,7 +1209,7 @@ class OrographicWindCorrection(
     BasePlugin,
 ):
     """Interpolate wind speeds to target height levels (if provided) and adjust
-    using a terrain-induced speed-up factor derived from unresolved-orography
+    using a terrain-induced wind-speed correction derived from unresolved-orography
     ancillaries.
 
     The correction can increase or reduce wind speed, depending on whether the
@@ -1220,7 +1220,7 @@ class OrographicWindCorrection(
 
     The terrain description (model orography, sub-grid scale and roughness) is
     taken from a donor grid point: the grid point itself or one of its four
-    cardinal neighbours, whichever has model orography closest to the
+    immediate neighbours, whichever has model orography closest to the
     unsmoothed orography of the grid point. The wind profile is always that of
     the grid point itself, with its near-surface shear adjusted to the donor's
     effective roughness length.
@@ -1276,7 +1276,7 @@ class OrographicWindCorrection(
         uncorrected_wind_cube: Cube,
     ) -> Cube:
         """Interpolate wind speeds to target height levels (if provided) and adjust
-        using a terrain-induced speed-up factor, for a single realization.
+        using a terrain-induced wind-speed correction, for a single realization.
 
         Args:
             uncorrected_wind_cube:
@@ -1391,7 +1391,7 @@ class OrographicWindCorrection(
             z0,
         )
         # Apply the correction.
-        # Corrected wind = background wind * speed-up factor.
+        # Corrected wind = background wind * correction factor.
         corrected_wind_speeds = target_wind_speeds * speed_up_factor
 
         return self._create_corrected_wind_speed_cube(
@@ -1408,7 +1408,7 @@ class OrographicWindCorrection(
 
         Copy metadata from the uncorrected forecast and replace the height
         points with ``self.target_height_levels``. The supplied wind speeds must
-        already include the terrain-induced speed-up correction.
+        already include the terrain-induced wind-speed correction.
 
         Args:
             template_cube:
@@ -1500,12 +1500,12 @@ class OrographicWindCorrection(
         target_height_levels: list[float] | None = None,
     ) -> Cube:
         """Interpolate wind speeds to target height levels (if provided) and adjust
-        using a terrain-induced speed-up factor.
+        using a terrain-induced wind-speed correction.
 
         Describe the unresolved terrain and model wind profile, calculate the
         expected terrain effect, and apply it as a wind-speed correction.
 
-        The speed-up factor is bounded between 0 and 2 inclusive: corrected
+        The correction factor is bounded between 0 and 2 inclusive: corrected
         winds may be weaker or stronger than the uncorrected winds at the same
         target heights, and any increase is capped at 100% (doubling).
 

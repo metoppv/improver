@@ -8,8 +8,8 @@ avoid errors associated with steep terrain gradients. Consequently, terrain
 features such as hills, ridges and escarpments are not fully resolved by the
 model.
 
-These unresolved terrain features can modify near-surface winds through local
-speed-up and sheltering effects. This plugin applies an unresolved-orography
+These unresolved terrain features can locally increase or reduce near-surface
+wind speeds. This plugin applies an unresolved-orography
 correction based on the linear theory of neutral flow over hills described by
 Howard and Clark (2007).
 
@@ -25,8 +25,8 @@ At a high level, the workflow is::
 
 The unresolved terrain is approximated as a sinusoidal ridge-trough system
 derived from model orography parameters. The resulting terrain-induced
-perturbation decays with height and is added to the model wind field through a
-multiplicative speed-up factor.
+perturbation decays with height and is applied to the model wind field through
+a multiplicative correction factor.
 
 
 Method Overview
@@ -35,15 +35,21 @@ Method Overview
 1. Select the donor grid point
 ------------------------------
 
-The model orography at a grid point may be a poor representation of the true
-terrain there. For each grid point, the candidates are the point itself and its
-north, south, east and west neighbours. The donor is the candidate whose model
-orography is closest to the unsmoothed orography of the grid point. Ties
-resolve to the grid point itself.
+The first step is to establish how well the terrain elevation at each grid point
+is represented by the NWP model. In some cases, the model terrain elevation at
+an immediate neighbour may better represent the unsmoothed terrain elevation at
+the location of interest. A donor grid point is therefore selected from the
+target grid point and its immediate neighbours, based on which has a model
+terrain elevation closest to the unsmoothed terrain elevation at the target
+grid point. If the target grid point ties for the closest match, it remains the
+donor.
 
-The orography standard deviation, silhouette roughness, model orography and
-effective roughness length used below are those of the donor. The higher-level 
-wind profile is that of the grid point itself.
+Information describing the terrain, including model orography, orography
+standard deviation, silhouette roughness and effective roughness length, is
+taken from the donor grid point. Wind speeds come from the NWP profile at the
+target grid point, not the donor. The target profile's near-surface shear is
+adjusted to match the donor's effective roughness length; at and above 300 m,
+the target profile is unchanged.
 
 2. Describe the unresolved terrain
 ----------------------------------
