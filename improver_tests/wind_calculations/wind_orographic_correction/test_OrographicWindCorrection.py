@@ -418,7 +418,7 @@ def test_process_preserves_masked_target_winds_in_output(
     )
     monkeypatch.setattr(
         wind_orographic_correction.OrographicWindCorrection,
-        "_calculate_speed_up_factor",
+        "_calculate_speed_correction_factor",
         staticmethod(lambda *args, **kwargs: np.ones((2, 2, 2), dtype=np.float32)),
     )
 
@@ -457,7 +457,7 @@ def test_process_combines_target_winds_with_correction_factor(monkeypatch):
 
     monkeypatch.setattr(
         wind_orographic_correction.OrographicWindCorrection,
-        "_calculate_speed_up_factor",
+        "_calculate_speed_correction_factor",
         staticmethod(_fake_correction_factor),
     )
 
@@ -954,7 +954,7 @@ def test_evaluate_spline_at_reference_heights_handles_top_boundary():
     )
 
 
-def _make_speed_up_inputs():
+def _make_speed_correction_inputs():
     """Return standard inputs for testing the wind-speed correction factor."""
     return {
         "characteristic_wavenumber": np.full((2, 2), 0.01, dtype=float),
@@ -1018,15 +1018,15 @@ def test_compute_inner_layer_response_handles_invalid_values():
         (np.array([10.0, np.nan], dtype=float), "contains non-finite"),
     ],
 )
-def test_calculate_speed_up_factor_validates_target_heights(
+def test_calculate_speed_correction_factor_validates_target_heights(
     target_heights,
     error_match,
 ):
     """Correction-factor calculation should reject invalid target-height inputs."""
-    inputs = _make_speed_up_inputs()
+    inputs = _make_speed_correction_inputs()
 
     with pytest.raises(ValueError, match=error_match):
-        _make_plugin()._calculate_speed_up_factor(
+        _make_plugin()._calculate_speed_correction_factor(
             characteristic_wavenumber=inputs["characteristic_wavenumber"],
             unresolved_orography_height=inputs["unresolved_orography_height"],
             target_heights=target_heights,
@@ -1036,11 +1036,11 @@ def test_calculate_speed_up_factor_validates_target_heights(
         )
 
 
-def test_calculate_speed_up_factor_returns_neutral_for_invalid_inputs():
+def test_calculate_speed_correction_factor_returns_neutral_for_invalid_inputs():
     """Invalid ancillary data should collapse to a neutral correction factor."""
-    inputs = _make_speed_up_inputs()
+    inputs = _make_speed_correction_inputs()
 
-    result = _make_plugin()._calculate_speed_up_factor(
+    result = _make_plugin()._calculate_speed_correction_factor(
         characteristic_wavenumber=np.full((2, 2), np.nan, dtype=float),
         unresolved_orography_height=inputs["unresolved_orography_height"],
         target_heights=inputs["target_heights"],
@@ -1052,11 +1052,11 @@ def test_calculate_speed_up_factor_returns_neutral_for_invalid_inputs():
     np.testing.assert_allclose(result, np.ones((2, 2, 2), dtype=float))
 
 
-def test_calculate_speed_up_factor_returns_unity_for_zero_unresolved_orography():
+def test_calculate_speed_correction_factor_returns_unity_for_zero_unresolved_orography():
     """Zero unresolved terrain should produce a neutral correction factor."""
-    inputs = _make_speed_up_inputs()
+    inputs = _make_speed_correction_inputs()
 
-    result = _make_plugin()._calculate_speed_up_factor(
+    result = _make_plugin()._calculate_speed_correction_factor(
         characteristic_wavenumber=inputs["characteristic_wavenumber"],
         unresolved_orography_height=np.zeros((2, 2), dtype=float),
         target_heights=inputs["target_heights"],
@@ -1068,7 +1068,7 @@ def test_calculate_speed_up_factor_returns_unity_for_zero_unresolved_orography()
     np.testing.assert_allclose(result, np.ones((2, 2, 2), dtype=float), atol=1e-8)
 
 
-def test_calculate_speed_up_factor_matches_expected_numeric_solution():
+def test_calculate_speed_correction_factor_matches_expected_numeric_solution():
     """Correction factor should satisfy independent scalar checkpoints."""
     characteristic_wavenumber = np.array([[0.01]], dtype=float)
     unresolved_orography_height = np.array([[20.0]], dtype=float)
@@ -1077,7 +1077,7 @@ def test_calculate_speed_up_factor_matches_expected_numeric_solution():
     reference_wind_speed = np.array([[8.0]], dtype=float)
     roughness_length = np.array([[0.1]], dtype=float)
 
-    result = _make_plugin()._calculate_speed_up_factor(
+    result = _make_plugin()._calculate_speed_correction_factor(
         characteristic_wavenumber=characteristic_wavenumber,
         unresolved_orography_height=unresolved_orography_height,
         target_heights=target_heights,
@@ -1092,9 +1092,9 @@ def test_calculate_speed_up_factor_matches_expected_numeric_solution():
     assert result[0, 0, 0] > result[1, 0, 0]
 
 
-def test_calculate_speed_up_factor_clips_fractional_perturbation(monkeypatch):
+def test_calculate_speed_correction_factor_clips_fractional_perturbation(monkeypatch):
     """Fractional perturbations should be clipped to the allowed range."""
-    inputs = _make_speed_up_inputs()
+    inputs = _make_speed_correction_inputs()
 
     def _huge_response(roughness_scaled_wavenumber_3d, *_args):
         """Return a deliberately extreme response to exercise the clipping path."""
@@ -1108,7 +1108,7 @@ def test_calculate_speed_up_factor_clips_fractional_perturbation(monkeypatch):
 
     unresolved = np.array([[20.0, -20.0], [20.0, -20.0]], dtype=float)
     target_winds = np.full((2, 2, 2), 1.0, dtype=float)
-    result = _make_plugin()._calculate_speed_up_factor(
+    result = _make_plugin()._calculate_speed_correction_factor(
         characteristic_wavenumber=inputs["characteristic_wavenumber"],
         unresolved_orography_height=unresolved,
         target_heights=inputs["target_heights"],
@@ -1125,10 +1125,10 @@ def test_calculate_speed_up_factor_clips_fractional_perturbation(monkeypatch):
 
 def test_lower_terrain_slows_the_wind():
     """Terrain below the model reduces wind speed without making it negative."""
-    inputs = _make_speed_up_inputs()
+    inputs = _make_speed_correction_inputs()
     inputs["unresolved_orography_height"][:] = -20.0
 
-    result = _make_plugin()._calculate_speed_up_factor(**inputs)
+    result = _make_plugin()._calculate_speed_correction_factor(**inputs)
 
     assert np.all(result < 1.0)
     assert np.all(result > 0.0)
@@ -1141,47 +1141,47 @@ def test_lower_terrain_slows_the_wind():
         pytest.param(125.0, 0, id="equally-close-keep-own-point"),
     ],
 )
-def test_donor_is_the_closest_height_match(true_height, expected_column):
+def test_source_is_the_closest_height_match(true_height, expected_column):
     """Choose the closest model height; keep the original point if tied."""
     model = np.array([[100.0, 150.0], [300.0, 300.0]])
     unsmoothed = np.array([[true_height, 150.0], [300.0, 300.0]])
 
-    y, x = wind_orographic_correction.OrographicWindCorrection._select_donor_indices(
+    y, x = wind_orographic_correction.OrographicWindCorrection._select_source_indices(
         unsmoothed, model
     )
 
     assert (y[0, 0], x[0, 0]) == (0, expected_column)
 
 
-def test_select_donor_indices_does_not_use_opposite_grid_edge():
-    """Do not select a donor from the opposite edge of the grid."""
+def test_select_source_indices_does_not_use_opposite_grid_edge():
+    """Do not select a source from the opposite edge of the grid."""
     model = np.full((3, 3), 100.0)
     model[2, 1] = 0.0
     unsmoothed = np.full((3, 3), 100.0)
     unsmoothed[0, 1] = 0.0
 
-    y, x = wind_orographic_correction.OrographicWindCorrection._select_donor_indices(
+    y, x = wind_orographic_correction.OrographicWindCorrection._select_source_indices(
         unsmoothed, model
     )
 
     assert (y[0, 1], x[0, 1]) == (0, 1)
 
 
-def test_select_donor_indices_ignores_masked_candidates():
-    """Ignore masked model heights when choosing a donor."""
+def test_select_source_indices_ignores_masked_candidates():
+    """Ignore masked model heights when choosing a source."""
     model = np.ma.masked_array(
         [[0.0, 100.0], [100.0, 0.0]], mask=[[False, True], [False, False]]
     )
     unsmoothed = np.array([[100.0, 100.0], [100.0, 100.0]])
-    y, x = wind_orographic_correction.OrographicWindCorrection._select_donor_indices(
+    y, x = wind_orographic_correction.OrographicWindCorrection._select_source_indices(
         unsmoothed, model
     )
     assert (y[0, 0], x[0, 0]) == (1, 0)
 
 
-def test_select_donor_indices_retains_native_point_without_valid_candidates():
-    """Keep the original point when no donor has a valid model height."""
-    y, x = wind_orographic_correction.OrographicWindCorrection._select_donor_indices(
+def test_select_source_indices_retains_native_point_without_valid_candidates():
+    """Keep the original point when no source has a valid model height."""
+    y, x = wind_orographic_correction.OrographicWindCorrection._select_source_indices(
         np.zeros((3, 3)), np.ma.masked_all((3, 3))
     )
     expected_y, expected_x = np.indices((3, 3))
@@ -1201,13 +1201,13 @@ def test_shear_ratio_is_one_for_equal_roughness():
 def test_shear_ratio_is_one_at_and_above_300m(height):
     """Shear adjustment leaves winds at and above 300 m unchanged."""
     result = _make_plugin()._calculate_roughness_shear_ratio(
-        np.array([height]), donor_roughness_length=0.5, native_roughness_length=0.05
+        np.array([height]), source_roughness_length=0.5, native_roughness_length=0.05
     )
     np.testing.assert_allclose(result, 1.0)
 
 
 @pytest.mark.parametrize(
-    "donor_roughness, own_roughness",
+    "source_roughness, own_roughness",
     [
         (np.nan, 0.1),
         (0.1, np.nan),
@@ -1215,33 +1215,33 @@ def test_shear_ratio_is_one_at_and_above_300m(height):
         (0.1, np.ma.masked_all(1)),
     ],
 )
-def test_missing_roughness_leaves_wind_unchanged(donor_roughness, own_roughness):
+def test_missing_roughness_leaves_wind_unchanged(source_roughness, own_roughness):
     """Leave winds unchanged if either roughness estimate is missing."""
     result = _make_plugin()._calculate_roughness_shear_ratio(
-        np.array([10.0]), donor_roughness, own_roughness
+        np.array([10.0]), source_roughness, own_roughness
     )
 
     np.testing.assert_allclose(result, 1.0)
 
 
 @pytest.mark.parametrize(
-    "donor_roughness, own_roughness, expected_multiplier",
+    "source_roughness, own_roughness, expected_multiplier",
     [
-        pytest.param(0.5, 0.05, 0.78053308, id="rougher-donor-slows-wind"),
-        pytest.param(0.05, 0.5, 1.28117568, id="smoother-donor-speeds-wind"),
+        pytest.param(0.5, 0.05, 0.78053308, id="rougher-source-slows-wind"),
+        pytest.param(0.05, 0.5, 1.28117568, id="smoother-source-speeds-wind"),
     ],
 )
-def test_shear_adjustment_at_10m(donor_roughness, own_roughness, expected_multiplier):
+def test_shear_adjustment_at_10m(source_roughness, own_roughness, expected_multiplier):
     """Check the 10 m adjustment against the expected log-profile ratio."""
     result = _make_plugin()._calculate_roughness_shear_ratio(
-        np.array([10.0]), donor_roughness, own_roughness
+        np.array([10.0]), source_roughness, own_roughness
     )
 
     np.testing.assert_allclose(result, expected_multiplier)
 
 
-def test_matching_donor_height_leaves_wind_unchanged():
-    """No correction is needed when donor height matches and roughness is equal."""
+def test_matching_source_height_leaves_wind_unchanged():
+    """No correction is needed when source height matches and roughness is equal."""
     plugin = _make_plugin(high_res_orog_value=100.0, model_orog_value=100.0)
     plugin.unsmoothed_orog_cube.data[0, 0] = 150.0
     plugin.model_orog_cube.data[0, 1] = 150.0
@@ -1255,8 +1255,8 @@ def test_matching_donor_height_leaves_wind_unchanged():
     np.testing.assert_allclose(result.data[0, 0], 3.0)
 
 
-def test_rougher_donor_reduces_10m_wind_but_preserves_300m_wind(monkeypatch):
-    """A rougher donor reduces low-level wind but leaves the 300 m wind unchanged."""
+def test_rougher_source_reduces_10m_wind_but_preserves_300m_wind(monkeypatch):
+    """A rougher source reduces low-level wind but leaves the 300 m wind unchanged."""
     plugin = _make_plugin(high_res_orog_value=100.0, model_orog_value=100.0)
     plugin.unsmoothed_orog_cube.data[0, 0] = 150.0
     plugin.model_orog_cube.data[0, 1] = 150.0
@@ -1274,9 +1274,9 @@ def test_rougher_donor_reduces_10m_wind_but_preserves_300m_wind(monkeypatch):
     np.testing.assert_allclose(result.data[:, 0, 0], [2.91571113, 10.0])
 
 
-def test_calculate_speed_up_factor_applies_vertical_decay(monkeypatch):
+def test_calculate_speed_correction_factor_applies_vertical_decay(monkeypatch):
     """The correction should weaken with increasing height."""
-    inputs = _make_speed_up_inputs()
+    inputs = _make_speed_correction_inputs()
 
     def _unit_response(roughness_scaled_wavenumber_3d, *_args):
         """Return a neutral response so the height dependence is isolated."""
@@ -1288,14 +1288,14 @@ def test_calculate_speed_up_factor_applies_vertical_decay(monkeypatch):
         staticmethod(_unit_response),
     )
 
-    result = _make_plugin()._calculate_speed_up_factor(**inputs)
+    result = _make_plugin()._calculate_speed_correction_factor(**inputs)
 
     assert np.all(result[0] > result[1])
 
 
-def test_calculate_speed_up_factor_masks_non_positive_target_winds(monkeypatch):
+def test_calculate_speed_correction_factor_masks_non_positive_target_winds(monkeypatch):
     """Zero or negative target winds should not receive perturbations."""
-    inputs = _make_speed_up_inputs()
+    inputs = _make_speed_correction_inputs()
 
     def _unit_response(roughness_scaled_wavenumber_3d, *_args):
         """Return a neutral response so the masking behavior is isolated."""
@@ -1314,7 +1314,7 @@ def test_calculate_speed_up_factor_masks_non_positive_target_winds(monkeypatch):
         ],
         dtype=float,
     )
-    result = _make_plugin()._calculate_speed_up_factor(
+    result = _make_plugin()._calculate_speed_correction_factor(
         characteristic_wavenumber=inputs["characteristic_wavenumber"],
         unresolved_orography_height=inputs["unresolved_orography_height"],
         target_heights=inputs["target_heights"],
@@ -1327,9 +1327,9 @@ def test_calculate_speed_up_factor_masks_non_positive_target_winds(monkeypatch):
     np.testing.assert_allclose(result[:, 1, 1], np.array([1.0, 1.0], dtype=float))
 
 
-def test_calculate_speed_up_factor_handles_masked_target_winds(monkeypatch):
+def test_calculate_speed_correction_factor_handles_masked_target_winds(monkeypatch):
     """Masked target winds should produce a neutral correction at masked points."""
-    inputs = _make_speed_up_inputs()
+    inputs = _make_speed_correction_inputs()
 
     def _unit_response(roughness_scaled_wavenumber_3d, *_args):
         """Return a neutral response so the masked-wind path is tested in isolation."""
@@ -1351,7 +1351,7 @@ def test_calculate_speed_up_factor_handles_masked_target_winds(monkeypatch):
         ),
     )
 
-    result = _make_plugin()._calculate_speed_up_factor(
+    result = _make_plugin()._calculate_speed_correction_factor(
         characteristic_wavenumber=inputs["characteristic_wavenumber"],
         unresolved_orography_height=inputs["unresolved_orography_height"],
         target_heights=inputs["target_heights"],
@@ -1390,12 +1390,12 @@ def test_calculate_speed_up_factor_handles_masked_target_winds(monkeypatch):
         },
     ],
 )
-def test_calculate_speed_up_factor_sets_unity_for_invalid_ancillary_points(
+def test_calculate_speed_correction_factor_sets_unity_for_invalid_ancillary_points(
     monkeypatch,
     mutator,
 ):
     """Invalid ancillary points should produce a neutral correction."""
-    inputs = _make_speed_up_inputs()
+    inputs = _make_speed_correction_inputs()
 
     def _unit_response(roughness_scaled_wavenumber_3d, *_args):
         """Return a neutral response so the invalid-ancillary path is isolated."""
@@ -1408,7 +1408,7 @@ def test_calculate_speed_up_factor_sets_unity_for_invalid_ancillary_points(
     )
 
     mutated = mutator(inputs)
-    result = _make_plugin()._calculate_speed_up_factor(
+    result = _make_plugin()._calculate_speed_correction_factor(
         characteristic_wavenumber=mutated["characteristic_wavenumber"],
         unresolved_orography_height=mutated["unresolved_orography_height"],
         target_heights=mutated["target_heights"],

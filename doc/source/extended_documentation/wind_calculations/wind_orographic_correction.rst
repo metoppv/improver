@@ -17,7 +17,7 @@ The method uses information describing the unresolved terrain together with the
 forecast wind profile to estimate the terrain-induced wind-speed perturbation.
 At a high level, the workflow is::
 
-    select the donor grid point
+    select the source grid point
         -> describe the unresolved terrain
         -> describe the wind profile
         -> calculate the expected terrain effect
@@ -32,23 +32,23 @@ a multiplicative correction factor.
 Method Overview
 ===============
 
-1. Select the donor grid point
-------------------------------
+1. Select the source grid point
+-------------------------------
 
 The first step is to establish how well the terrain elevation at each grid point
 is represented by the NWP model. In some cases, the model terrain elevation at
 an immediate neighbour may better represent the unsmoothed terrain elevation at
-the location of interest. A donor grid point is therefore selected from the
+the location of interest. A source grid point is therefore selected from the
 target grid point and its immediate neighbours, based on which has a model
 terrain elevation closest to the unsmoothed terrain elevation at the target
 grid point. If the target grid point ties for the closest match, it remains the
-donor.
+source.
 
 Information describing the terrain, including model orography, orography
 standard deviation, silhouette roughness and effective roughness length, is
-taken from the donor grid point. Wind speeds come from the NWP profile at the
-target grid point, not the donor. The target profile's near-surface shear is
-adjusted to match the donor's effective roughness length; at and above 300 m,
+taken from the source grid point. Wind speeds come from the NWP profile at the
+target grid point, not the source. The target profile's near-surface shear is
+adjusted to match the source's effective roughness length; at and above 300 m,
 the target profile is unchanged.
 
 2. Describe the unresolved terrain
@@ -58,10 +58,10 @@ The unresolved-terrain height is calculated at each grid point as:
 
 .. math::
 
-   \Delta h = h_{\mathrm{unsmoothed}} - h_{\mathrm{model,donor}}.
+   \Delta h = h_{\mathrm{unsmoothed}} - h_{\mathrm{model,source}}.
 
 This difference describes how much higher or lower the true (e.g. unsmoothed)
-terrain at the grid point is than the terrain represented by the donor in the
+terrain at the grid point is than the terrain represented by the source in the
 NWP model.
 
 The horizontal scale of the unresolved terrain must also be estimated. The
@@ -119,7 +119,7 @@ representative background wind is therefore required to scale the terrain
 response.
 
 For each grid point, the reference height is calculated from the characteristic
-terrain wavenumber of the donor:
+terrain wavenumber of the source:
 
 .. math::
 
@@ -156,8 +156,8 @@ This is different to the legacy system, which needed an explicitly provided
 roughness-length ancillary.
 
 The wind profile of the grid point is then adjusted so that its near-surface
-shear corresponds to the donor's effective roughness length
-:math:`z_{0,\mathrm{donor}}`, rather than its own :math:`z_{0,\mathrm{native}}`.
+shear corresponds to the source's effective roughness length
+:math:`z_{0,\mathrm{source}}`, rather than its own :math:`z_{0,\mathrm{native}}`.
 With the neutral profile shape normalised to 1 at 300 m,
 
 .. math::
@@ -165,10 +165,10 @@ With the neutral profile shape normalised to 1 at 300 m,
    R(z, z_0) = \frac{\ln(1 + z/z_0)}{\ln(1 + 300/z_0)},
    \qquad
    U_{\mathrm{background}}(z) = U_{\mathrm{PCHIP}}(z)\,
-       \frac{R(z, z_{0,\mathrm{donor}})}{R(z, z_{0,\mathrm{native}})},
+       \frac{R(z, z_{0,\mathrm{source}})}{R(z, z_{0,\mathrm{native}})},
 
 where heights above 300 m are treated as 300 m. Wind speeds at and above 300 m
-are therefore unchanged, and the adjustment is the identity when the donor is
+are therefore unchanged, and the adjustment is the identity when the source is
 the grid point itself. The same adjustment is applied to the reference wind
 speed, evaluated at :math:`\min(z_s, 300\,\mathrm{m})`.
 
@@ -207,7 +207,7 @@ multiplicative correction factor:
        U_{\mathrm{background}}(z)\,[1 + f(z)].
 
 The correction factor is therefore between 0 and 2. It exceeds 1 where the
-unsmoothed terrain is higher than the donor's model terrain and is below 1
+unsmoothed terrain is higher than the source's model terrain and is below 1
 where it is lower. Invalid ancillary values receive a neutral
 correction factor of 1, while masked target winds remain masked.
 
