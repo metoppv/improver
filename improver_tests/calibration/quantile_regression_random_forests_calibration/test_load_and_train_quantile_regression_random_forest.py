@@ -15,6 +15,7 @@ from improver.calibration import get_training_period_cycles
 from improver.calibration.load_and_train_quantile_regression_random_forest import (
     LoadForTrainQRF,
     PrepareAndTrainQRF,
+    valid_observations,
 )
 from improver.calibration.quantile_regression_random_forest import (
     QRFFeatures,
@@ -815,13 +816,13 @@ def test_load_for_qrf_projects_columns_and_pushes_filters(tmp_path, monkeypatch)
     )
 
     read_calls = []
-    original_read = plugin._read_and_normalise_parquet
+    original_read = plugin._read_dataset
 
     def read_table_spy(path, *args, **kwargs):
         read_calls.append((path, kwargs.copy()))
         return original_read(path, *args, **kwargs)
 
-    monkeypatch.setattr(plugin, "_read_and_normalise_parquet", read_table_spy)
+    monkeypatch.setattr(plugin, "_read_dataset", read_table_spy)
     plugin([forecast_path, truth_path])
 
     assert [path for path, _ in read_calls] == [
@@ -873,6 +874,44 @@ def test_load_for_qrf_projects_columns_and_pushes_filters(tmp_path, monkeypatch)
     ]
     assert all(call["observation_filter"] is not None for call in forecast_calls)
     assert truth_calls[0].get("observation_filter") is None
+
+
+def test_valid_observations():
+    """Rows without an observation or without a site identifier are removed."""
+    truth = pd.DataFrame(
+        {
+            "wmo_id": ["03001", "03002", None, "03004"],
+            "latitude": [50.0, 51.0, 52.0, np.nan],
+            "ob_value": [1.0, np.nan, 3.0, 4.0],
+        }
+    )
+    assert valid_observations(truth, ["wmo_id"]).index.tolist() == [0, 3]
+    assert valid_observations(truth, ["wmo_id", "latitude"]).index.tolist() == [0]
+
+
+def test_load_for_qrf_retains_null_times(tmp_path):
+    """Forecast rows with a null time are not discarded by the observation filter,
+    in the same way as rows with null site identifiers."""
+    forecast_path, source, _ = _create_multi_site_forecast_parquet_file(
+        tmp_path, representation="percentile"
+    )
+    truth_path, _ = _create_multi_site_truth_parquet_file(tmp_path)
+    is_null_time = (source["diagnostic"] == "temperature_at_screen_level") & (
+        source["wmo_id"] == "03001"
+    )
+    source.loc[is_null_time, "time"] = pd.NaT
+    source.to_parquet(forecast_path / "forecast.parquet", index=False)
+    plugin = LoadForTrainQRF(
+        experiments=["latestblend"],
+        feature_config={"air_temperature": ["mean"]},
+        parquet_diagnostic_names=["temperature_at_screen_level"],
+        cf_names=["air_temperature"],
+        forecast_periods="6",
+        cycletime="20170103T0000Z",
+        training_length=2,
+    )
+    forecast, _, _ = plugin([forecast_path, truth_path])
+    assert forecast.loc[forecast["time"].isna(), "wmo_id"].tolist() == ["03001"]
 
 
 def test_load_for_qrf_absent_forecast_with_empty_truth(tmp_path):
@@ -1079,9 +1118,9 @@ def test_load_validates_forecast_keys_after_filtering(tmp_path, column, invalid)
     )
     if column == "wmo_id":
         with pytest.raises(ValueError, match=f"Diagnostic 'air_temperature'.*{column}"):
-            loader._read_parquet_files(forecast_path, truth_path, [21600])
+            loader._read_parquet_files(forecast_path, truth_path)
     else:
-        forecast, truth = loader._read_parquet_files(forecast_path, truth_path, [21600])
+        forecast, truth = loader._read_parquet_files(forecast_path, truth_path)
         if invalid == "missing":
             assert forecast is truth is None
         else:
@@ -1501,16 +1540,29 @@ def test_unexpected_loading(
             )
         return
 
-    # Create an instance of LoadForTrainQRF with the required parameters
-    plugin = LoadForTrainQRF(
-        experiments=experiments,
-        feature_config=feature_config,
-        parquet_diagnostic_names=parquet_diagnostic_names,
-        cf_names=cf_names,
-        forecast_periods=forecast_periods,
-        cycletime="20170103T0000Z",
-        training_length=2,
-    )
+    def create_plugin():
+        return LoadForTrainQRF(
+            experiments=experiments,
+            feature_config=feature_config,
+            parquet_diagnostic_names=parquet_diagnostic_names,
+            cf_names=cf_names,
+            forecast_periods=forecast_periods,
+            cycletime="20170103T0000Z",
+            training_length=2,
+        )
+
+    # Invalid forecast periods are rejected when the plugin is created.
+    invalid_periods_messages = {
+        "alternative_forecast_period": "The forecast_periods argument",
+        "forecast_period_range_too_few_parts": "exactly 3 parts",
+        "forecast_period_range_too_many_parts": "exactly 3 parts",
+    }
+    if exception in invalid_periods_messages:
+        with pytest.raises(ValueError, match=invalid_periods_messages[exception]):
+            create_plugin()
+        return
+
+    plugin = create_plugin()
 
     if exception == "non_matching_truth":
         with pytest.raises(IOError, match="The requested filepath"):
@@ -1546,15 +1598,6 @@ def test_unexpected_loading(
         with pytest.raises(
             ValueError, match="contain neither 'percentile' nor 'realization' fields"
         ):
-            plugin(file_paths)
-    elif exception == "alternative_forecast_period":
-        with pytest.raises(ValueError, match="The forecast_periods argument"):
-            plugin(file_paths)
-    elif exception == "forecast_period_range_too_few_parts":
-        with pytest.raises(ValueError, match="exactly 3 parts"):
-            plugin(file_paths)
-    elif exception == "forecast_period_range_too_many_parts":
-        with pytest.raises(ValueError, match="exactly 3 parts"):
             plugin(file_paths)
     elif exception == "no_quantile_forest_package":
         plugin.quantile_forest_installed = False

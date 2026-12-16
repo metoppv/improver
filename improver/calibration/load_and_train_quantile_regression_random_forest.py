@@ -7,6 +7,7 @@
 
 import pathlib
 import warnings
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional, Union
 
@@ -42,6 +43,11 @@ except ModuleNotFoundError:
     # Define empty class to avoid type hint errors.
     class RandomForestQuantileRegressor:
         pass
+
+
+def valid_observations(truth_df: pd.DataFrame, site_id_keys: list[str]) -> pd.DataFrame:
+    """Remove truth rows without an observation or without a site identifier."""
+    return truth_df.dropna(subset=["ob_value", *site_id_keys])
 
 
 class LoadForTrainQRF(PostProcessingPlugin):
@@ -103,9 +109,7 @@ class LoadForTrainQRF(PostProcessingPlugin):
         self.features = QRFFeatures.from_dict(feature_config)
         self.parquet_diagnostic_names = parquet_diagnostic_names
         self.cf_names = cf_names
-        self.forecast_periods = (
-            forecast_periods  # TODO - move forecast_periods to __init__
-        )
+        self.forecast_periods = self._parse_forecast_periods(forecast_periods)
         self.cycletime = cycletime
         self.training_length = training_length
         self.experiments = experiments
@@ -134,11 +138,13 @@ class LoadForTrainQRF(PostProcessingPlugin):
         """CF name of the diagnostic being calibrated, listed first in cf_names."""
         return self.cf_names[0]
 
-    def _parse_forecast_periods(
-        self,
-    ) -> list[int]:  # TODO - move forecast_periods to __init__
+    @staticmethod
+    def _parse_forecast_periods(forecast_periods: str) -> list[int]:
         """Parse the forecast periods argument to produce a list of forecast periods
         in seconds.
+
+        Args:
+            forecast_periods: Forecast periods in hours, as described for the plugin.
 
         Returns:
             List of forecast periods in seconds, deduplicated and sorted.
@@ -150,7 +156,7 @@ class LoadForTrainQRF(PostProcessingPlugin):
         all_periods = []
 
         # Support semicolon-separated ranges
-        tokens = self.forecast_periods.split(";")
+        tokens = forecast_periods.split(";")
 
         for token in tokens:
             token = token.strip()
@@ -172,15 +178,14 @@ class LoadForTrainQRF(PostProcessingPlugin):
                         "The forecast_periods argument must be a single integer, "
                         "a range in the form 'start:end:interval', "
                         "or semicolon-separated ranges e.g. '1:133:1;135:199:3'. "
-                        f"The forecast period provided was: {self.forecast_periods}."
+                        f"The forecast period provided was: {forecast_periods}."
                     )
                     raise ValueError(msg)
 
         # Deduplicate and sort, then convert to seconds
-        forecast_periods = sorted(set(all_periods))
-        return [fp * SECONDS_IN_HOUR for fp in forecast_periods]
+        return [fp * SECONDS_IN_HOUR for fp in sorted(set(all_periods))]
 
-    def _read_and_normalise_parquet(
+    def _read_dataset(
         self,
         path: pathlib.Path | str,
         columns: list[str],
@@ -256,14 +261,17 @@ class LoadForTrainQRF(PostProcessingPlugin):
         import pyarrow.dataset as ds
 
         keys = self.unique_site_id_keys
-        valid = truth_df.dropna(subset=["ob_value", *keys])
+        valid = valid_observations(truth_df, keys)
         if valid.empty:
             return None
 
+        # Rows with null forecast keys or times are retained, so that they are
+        # handled by the later validation rather than being silently dropped.
         time_type = schema.field("time").type
         times = pa.array(valid["time"].unique(), type=time_type)
         # Parquet statistics can use a different timestamp unit or timezone spelling.
-        predicate = ds.field("time").cast(time_type).isin(times)
+        time = ds.field("time").cast(time_type)
+        predicate = time.is_null() | time.isin(times)
         for key in keys:
             dtype = schema.field(key).type
             # Float site keys may be rounded before the final truth match.
@@ -271,60 +279,141 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 continue
             field = self._site_key_expression(key, schema)
             values = pa.array(valid[key].unique(), type=dtype)
-            # Retain null forecast keys for the existing key validation.
             predicate = predicate & (field.is_null() | field.isin(values))
         return predicate
 
-    def _forecast_merge_columns(self, representation: Optional[str]) -> list[str]:
-        columns = [
-            *self.unique_site_id_keys,
-            "forecast_reference_time",
-            "forecast_period",
-        ]
-        if representation is not None:
-            columns.append(representation)
-        return columns
+    @staticmethod
+    def _representation_column(schema: "pa.Schema") -> str:
+        """Name of the column that distinguishes the members of the forecast."""
+        return "percentile" if "percentile" in schema.names else "realization"
 
     def _forecast_columns_to_load(
-        self, representation: Optional[str], is_first_file: bool
+        self, schema: "pa.Schema", is_target: bool
     ) -> list[str]:
-        columns = [*self._forecast_merge_columns(representation), "forecast"]
-
-        # first parquet file - also load location_features and "time" for time_features
-        if is_first_file:
-            columns.extend(
-                [
-                    "time",
-                    *self.features.location_feature_names,
-                ]
-            )
+        columns = [
+            *get_forecast_key_columns(self.unique_site_id_keys),
+            self._representation_column(schema),
+            "forecast",
+        ]
+        # The time and location features are taken from the target diagnostic.
+        if is_target:
+            columns.extend(["time", *self.features.location_feature_names])
         return list(dict.fromkeys(columns))
 
     def _truth_columns_to_load(self) -> list[str]:
+        return [*self.unique_site_id_keys, "time", "ob_value"]
+
+    @property
+    def _truth_filters(self) -> list[list[tuple[str, str, object]]]:
+        return [[("diagnostic", "==", self.parquet_diagnostic_names[0])]]
+
+    @cached_property
+    def _forecast_reference_times(self) -> list:
+        """Forecast reference times of the training period for every forecast period."""
+        forecast_reference_times = []
+        for forecast_period in self.forecast_periods:
+            forecast_reference_times.extend(
+                get_training_period_cycles(
+                    self.cycletime, forecast_period, self.training_length
+                )
+            )
+        return list(set(forecast_reference_times))
+
+    def _forecast_filters(
+        self, parquet_diagnostic_name: str, experiment: str
+    ) -> list[list[tuple[str, str, object]]]:
+        """Filters selecting one diagnostic of the training period."""
         return [
-            *self.unique_site_id_keys,
-            "time",
-            "ob_value",
+            [
+                ("diagnostic", "==", parquet_diagnostic_name),
+                ("forecast_reference_time", "in", self._forecast_reference_times),
+                ("forecast_period", "in", self.forecast_periods),
+                ("experiment", "==", experiment),
+            ]
         ]
+
+    def _read_diagnostic(
+        self,
+        forecast_table_path: pathlib.Path | str,
+        schema: "pa.Schema",
+        parquet_diagnostic_name: str,
+        cf_name: str,
+        experiment: str,
+        observation_filter: Optional["ds.Expression"],
+        is_target: bool,
+    ) -> Optional[pd.DataFrame]:
+        """Read one forecast diagnostic and reduce it to one row per forecast key.
+
+        Args:
+            forecast_table_path: Path to the forecast parquet file.
+            schema: Schema of the forecast parquet files.
+            parquet_diagnostic_name: Name of the diagnostic in the parquet files.
+            cf_name: CF name of the diagnostic.
+            experiment: Name of the experiment to select.
+            observation_filter: Predicate restricting the sites and validity times.
+            is_target: Whether this is the diagnostic being calibrated.
+
+        Returns:
+            DataFrame with one feature row per forecast key, or None if no rows of
+            the target diagnostic are available.
+
+        Raises:
+            ValueError: If no rows of another diagnostic are available.
+        """
+        filters = self._forecast_filters(parquet_diagnostic_name, experiment)
+        df = self._read_dataset(
+            forecast_table_path,
+            filters=filters,
+            schema=schema,
+            columns=self._forecast_columns_to_load(schema, is_target),
+            observation_filter=observation_filter,
+        )
+        if df.empty:
+            if is_target:
+                return None
+            if observation_filter is not None and self._has_rows(
+                forecast_table_path, filters, schema
+            ):
+                msg = (
+                    f"No rows of the parquet diagnostic {parquet_diagnostic_name} "
+                    "match the sites and validity times of the truth data."
+                )
+            else:
+                msg = (
+                    "The requested parquet diagnostic name is not present in the "
+                    f"forecast parquet file: {parquet_diagnostic_name}."
+                )
+            raise ValueError(msg)
+
+        # Validate the forecast keys and representation, keep only the first row of
+        # any duplicates with a warning, and apply the configured aggregations.
+        return prepare_diagnostic_features(
+            df.rename(columns={"forecast": cf_name}),
+            cf_name,
+            self.features,
+            calibration_target_name=self.calibration_target_name,
+            transformation=self.transformation,
+            pre_transform_addition=self.pre_transform_addition,
+            unique_site_id_keys=self.unique_site_id_keys,
+        )
 
     def _read_parquet_files(
         self,
         forecast_table_path: pathlib.Path | str,
         truth_table_path: pathlib.Path | str,
-        forecast_periods: list[int],  # TODO - move forecast_periods to __init__
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
         """Read and reduce each forecast diagnostic before joining on forecast keys.
 
         Truth observations are loaded first, without deduplication, to constrain the
         forecast scans. If the target forecast is absent, (None, None) is returned
-        even when the truth is empty. This assumes a common validity time for all members of
-        each forecast key. Exact site/time matching remains in training preparation.
-        Forecast duplicates keep their first row with a warning; forecast keys are
-        validated after filtering.
+        even when the truth is empty. This assumes a common validity time for all
+        members of each forecast key. Exact site/time matching remains in training
+        preparation. Forecast duplicates keep their first row with a warning;
+        forecast keys are validated after filtering.
+
         Args:
             forecast_table_path: Path to the forecast parquet file.
             truth_table_path: Path to the truth parquet file.
-            forecast_periods: List of forecast periods in seconds.
 
         Returns:
             Tuple containing:
@@ -341,118 +430,55 @@ class LoadForTrainQRF(PostProcessingPlugin):
             ValueError: If the truth parquet file does not contain the expected
                 fields.
         """
-        truth_filters = [[("diagnostic", "==", self.parquet_diagnostic_names[0])]]
-        truth_df = self._read_and_normalise_parquet(
+        truth_df = self._read_dataset(
             truth_table_path,
-            filters=truth_filters,
+            filters=self._truth_filters,
             schema=CalibrationSchemas.truth_schema(),
             columns=self._truth_columns_to_load(),
         )
-        # build filters for parquet loading - forecast_reference_times and forecast_periods
-        # TODO - move to functions
-        forecast_reference_times = []
-        for forecast_period in forecast_periods:
-            # Load forecasts from parquet file filtering by diagnostic and forecast_reference_time.
-            forecast_reference_times.extend(
-                get_training_period_cycles(
-                    self.cycletime, forecast_period, self.training_length
-                )
-            )
-        forecast_reference_times = list(set(forecast_reference_times))
         parquet_files = sorted(Path(forecast_table_path).glob("**/*.parquet"))
         schema = CalibrationSchemas.forecast_schema(parquet_files)
-        representation = "percentile" if "percentile" in schema.names else "realization"
-        diagnostic_filters = [
-            [
-                [
-                    ("diagnostic", "==", parquet_diagnostic_name),
-                    ("forecast_reference_time", "in", forecast_reference_times),
-                    ("forecast_period", "in", sorted(set(forecast_periods))),
-                    ("experiment", "==", experiment),
-                ]
-            ]
-            for parquet_diagnostic_name, experiment in zip(
-                self.parquet_diagnostic_names, self.experiments
-            )
-        ]
 
         if truth_df.empty:
             # Missing forecasts mean there is nothing to train with, whatever the
             # truth contains. Only raise if forecasts exist but there is no truth.
-            if not self._has_rows(forecast_table_path, diagnostic_filters[0], schema):
+            target_filters = self._forecast_filters(
+                self.parquet_diagnostic_names[0], self.experiments[0]
+            )
+            if not self._has_rows(forecast_table_path, target_filters, schema):
                 return None, None
             raise OSError(
                 f"The requested filepath {truth_table_path} does not contain the "
-                f"requested contents: {truth_filters}"
+                f"requested contents: {self._truth_filters}"
             )
         observation_filter = self._observation_filter(truth_df, schema)
 
+        key_columns = get_forecast_key_columns(self.unique_site_id_keys)
         forecast_df = None
-        for filters, parquet_diagnostic_name, cf_name in zip(
-            diagnostic_filters, self.parquet_diagnostic_names, self.cf_names
+        for index, (parquet_diagnostic_name, cf_name, experiment) in enumerate(
+            zip(self.parquet_diagnostic_names, self.cf_names, self.experiments)
         ):
-            columns_to_load = self._forecast_columns_to_load(
-                representation=representation, is_first_file=forecast_df is None
-            )
-
-            df = self._read_and_normalise_parquet(
+            df = self._read_diagnostic(
                 forecast_table_path,
-                filters=filters,
-                schema=schema,
-                columns=columns_to_load,
-                observation_filter=observation_filter,
-            )
-
-            if df.empty:
-                # No forecasts to train with, whether the target diagnostic is absent
-                # or none of it matches the truth sites and validity times.
-                if forecast_df is None:
-                    return None, None
-                if observation_filter is not None and self._has_rows(
-                    forecast_table_path, filters, schema
-                ):
-                    msg = (
-                        f"No rows of the parquet diagnostic {parquet_diagnostic_name} "
-                        "match the sites and validity times of the truth data."
-                    )
-                else:
-                    msg = (
-                        "The requested parquet diagnostic name is not present in the "
-                        f"forecast parquet file: {parquet_diagnostic_name}."
-                    )
-                raise ValueError(msg)
-
-            df.rename(columns={"forecast": cf_name}, inplace=True)
-            # validate forecast keys and representation, keep only first row in case of duplication and warn
-            # apply configured aggregations when this diagnostic is an ensemble feature
-            df = prepare_diagnostic_features(
-                df,
+                schema,
+                parquet_diagnostic_name,
                 cf_name,
-                self.features,
-                calibration_target_name=self.calibration_target_name,
-                transformation=self.transformation,
-                pre_transform_addition=self.pre_transform_addition,
-                unique_site_id_keys=self.unique_site_id_keys,
+                experiment,
+                observation_filter,
+                is_target=index == 0,
             )
-
-            # first parquet file - no need to merge anything - assign to forecast_df
+            if df is None:
+                return None, None
             if forecast_df is None:
                 forecast_df = df
                 continue
-
-            # subsequent parquet files - need to merge into forecast_df
-            forecast_key_columns = get_forecast_key_columns(self.unique_site_id_keys)
             forecast_df = add_feature_from_df_to_df(
                 forecast_df,
                 df,
-                [column for column in df.columns if column not in forecast_key_columns],
-                forecast_key_columns,
+                [column for column in df.columns if column not in key_columns],
+                key_columns,
                 validate="one_to_one",
             )
-
-        # TODO - what is the index - is it helpful for the adding of features, can we reset earlier?
-        forecast_df = forecast_df.reset_index(drop=True)
-
         return forecast_df, truth_df
 
     def process(
@@ -514,10 +540,8 @@ class LoadForTrainQRF(PostProcessingPlugin):
             warnings.warn(msg)
             return None, None, None
 
-        # TODO - move to the init
-        forecast_periods = self._parse_forecast_periods()
         forecast_df, truth_df = self._read_parquet_files(
-            forecast_table_path, truth_table_path, forecast_periods
+            forecast_table_path, truth_table_path
         )
 
         if forecast_df is None:
@@ -676,7 +700,7 @@ class PrepareAndTrainQRF(PostProcessingPlugin):
             ValueError: If the truth DataFrame is empty after removing incomplete
                 rows or after matching site/time pairs.
         """
-        truth_df.dropna(subset=["ob_value"] + [*self.unique_site_id_keys], inplace=True)
+        truth_df = valid_observations(truth_df, self.unique_site_id_keys)
 
         if truth_df.empty:
             msg = "Empty truth DataFrame after removing NaNs."

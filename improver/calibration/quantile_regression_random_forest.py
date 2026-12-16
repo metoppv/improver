@@ -425,7 +425,7 @@ def get_forecast_key_columns(unique_site_id_keys: Union[list[str], str]) -> list
     """Columns identifying a forecast independently of its ensemble member."""
     if isinstance(unique_site_id_keys, str):
         unique_site_id_keys = [unique_site_id_keys]
-    return ["forecast_reference_time", "forecast_period", *unique_site_id_keys]
+    return [*unique_site_id_keys, "forecast_reference_time", "forecast_period"]
 
 
 def normalise_diagnostic_dataframe(
