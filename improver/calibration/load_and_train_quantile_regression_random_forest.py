@@ -386,10 +386,13 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 )
             raise ValueError(msg)
 
-        # Validate the forecast keys and representation, keep only the first row of
-        # any duplicates with a warning, and apply the configured aggregations.
+        # Rename in place, as a copy of the member-level DataFrame would double the
+        # peak memory use. Then validate the forecast keys and representation, keep
+        # only the first row of any duplicates with a warning, and apply the
+        # configured aggregations.
+        df.rename(columns={"forecast": cf_name}, inplace=True)
         return prepare_diagnostic_features(
-            df.rename(columns={"forecast": cf_name}),
+            df,
             cf_name,
             self.features,
             calibration_target_name=self.calibration_target_name,

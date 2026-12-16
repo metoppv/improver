@@ -480,11 +480,14 @@ def normalise_diagnostic_dataframe(
         column for column in REPRESENTATION_COLUMNS if column in df.columns
     ]
 
-    # drop representation columns that have all null values
-    df = df.drop(
-        columns=[column for column in representations if df[column].isna().all()]
-    )
-    representations = [column for column in representations if column in df.columns]
+    # Drop representation columns that have all null values. DataFrame.drop copies
+    # the whole DataFrame, even when there is nothing to drop.
+    null_representations = [
+        column for column in representations if df[column].isna().all()
+    ]
+    if null_representations:
+        df = df.drop(columns=null_representations)
+        representations = [c for c in representations if c not in null_representations]
 
     # ensure there is at most 1 representation column
     if len(representations) > 1:
@@ -509,7 +512,8 @@ def normalise_diagnostic_dataframe(
             "keeping the first row in input order.",
             stacklevel=2,
         )
-        df = df.loc[~duplicate_rows]
+        # Copy so that later assignments do not act on a slice of the original.
+        df = df.loc[~duplicate_rows].copy()
     return df
 
 
@@ -529,6 +533,9 @@ def prepare_diagnostic_features(
     Existing aggregation implementations define statistics and threshold handling.
     Metadata is retained from the first row for each forecast key. Deterministic values
     are retained without ensemble aggregation.
+
+    To limit memory use, df is not copied, so the target diagnostic of the input
+    DataFrame may be transformed in place.
     """
     # validate forecast keys and representation, keep only first row in case of duplication and warn
     df = normalise_diagnostic_dataframe(df, diagnostic_name, unique_site_id_keys)
