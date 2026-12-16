@@ -214,6 +214,19 @@ correction factor of 1, while masked target winds remain masked.
 Corrected winds are returned on either the original forecast height levels or
 user-specified target heights if these are supplied.
 
+Known limitations
+=================
+
+The correction factor can reach 0, which sets the corrected wind speed to 0.
+This happens when the terrain-induced reduction is as large as the background
+wind and the perturbation reaches its lower limit of -1. It is most likely in
+light background winds, and at grid points where the model orography is much
+higher than the unsmoothed orography, such as valley floors in high, rugged
+terrain. Over the UK, this effect is rare and intermittent. The method is
+intended for hub height wind applications over the UK, where this has little
+impact, but a corrected wind of 0 should be treated with caution in very steep
+terrain.
+
 Input Requirements
 ==================
 
