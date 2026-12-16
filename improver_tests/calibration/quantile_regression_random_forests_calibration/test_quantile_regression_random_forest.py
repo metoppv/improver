@@ -38,6 +38,7 @@ from improver.calibration.quantile_regression_random_forest import (
     normalise_diagnostic_dataframe,
     prepare_diagnostic_features,
     quantile_forest_package_available,
+    reverse_transformation,
 )
 from improver.metadata.constants.time_types import DT_FORMAT
 from improver.synthetic_data.set_up_test_cubes import set_up_spot_variable_cube
@@ -605,7 +606,7 @@ def test_quantile_forest_package_available():
 def test_prep_feature_single_time(
     representation, feature_name, expected, expected_dtype
 ):
-    """Test computing a feature with prep_features_from_config for a single time."""
+    """Test computing a feature for a single time."""
     variable_name = "wind_speed_at_10m"
 
     forecast_reference_time = "20170101T0000Z"
@@ -716,7 +717,7 @@ def test_prep_feature_nan_exception():
     ],
 )
 def test_prep_feature_more_times(feature_name, expected, expected_dtype):
-    """Test computing a feature with prep_features_from_config for multiple times."""
+    """Test computing a feature for multiple times."""
     forecast_reference_times = [
         "20170101T0000Z",
         "20170101T0000Z",
@@ -859,6 +860,15 @@ def test_apply_transformation(transformation, pre_transform_addition=10):
 
     result = apply_transformation(data, transformation, pre_transform_addition)
     np.testing.assert_allclose(result, expected, atol=1e-6)
+
+
+@pytest.mark.parametrize("transformation", ["log", "log10", "sqrt", "cbrt", None])
+def test_reverse_transformation(transformation, pre_transform_addition=10):
+    """Test that reverse_transformation undoes apply_transformation."""
+    data = np.array([0, 1, 2, 30], dtype=np.float32)
+    transformed = apply_transformation(data, transformation, pre_transform_addition)
+    result = reverse_transformation(transformed, transformation, pre_transform_addition)
+    np.testing.assert_allclose(result, data, atol=1e-4)
 
 
 @pytest.mark.parametrize(

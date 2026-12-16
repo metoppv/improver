@@ -622,14 +622,23 @@ def _drop_nans_from_forecast_df(
         )
 
 
-def _check_valid_transformation(transformation: str):
+# Each supported transformation, with the function that reverses it.
+_TRANSFORMATIONS = {
+    "log": (np.log, np.exp),
+    "log10": (np.log10, lambda data: 10**data),
+    "sqrt": (np.sqrt, lambda data: data**2),
+    "cbrt": (np.cbrt, lambda data: data**3),
+}
+
+
+def _check_valid_transformation(transformation: Optional[str]):
     """Check if the transformation is one of the supported types.
     Args:
         transformation: Transformation to be checked.
     Raises:
         ValueError: If the transformation is not one of the supported types.
     """
-    if transformation not in ["log", "log10", "sqrt", "cbrt", None]:
+    if transformation is not None and transformation not in _TRANSFORMATIONS:
         msg = (
             "Currently the only supported transformations are log, log10, sqrt "
             f"and cbrt. The transformation supplied was {transformation}."
@@ -638,7 +647,7 @@ def _check_valid_transformation(transformation: str):
 
 
 def apply_transformation(
-    data: np.ndarray, transformation: str, pre_transform_addition: float
+    data: np.ndarray, transformation: Optional[str], pre_transform_addition: float
 ):
     """Apply the specified transformation to the data.
     Args:
@@ -649,7 +658,25 @@ def apply_transformation(
         Transformed data.
     """
     if transformation:
-        data = getattr(np, transformation)(data + pre_transform_addition)
+        forward, _ = _TRANSFORMATIONS[transformation]
+        data = forward(data + pre_transform_addition)
+    return data
+
+
+def reverse_transformation(
+    data: np.ndarray, transformation: Optional[str], pre_transform_addition: float
+):
+    """Reverse the transformation applied by apply_transformation.
+    Args:
+        data: Transformed data.
+        transformation: Transformation that was applied.
+        pre_transform_addition: Value that was added before the transformation.
+    Returns:
+        Data in the original space.
+    """
+    if transformation:
+        _, reverse = _TRANSFORMATIONS[transformation]
+        data = reverse(data) - pre_transform_addition
     return data
 
 
@@ -838,25 +865,6 @@ class ApplyQuantileRegressionRandomForests(PostProcessingPlugin):
         self.pre_transform_addition = pre_transform_addition
         self.unique_site_id_keys = unique_site_id_keys
 
-    def _reverse_transformation(self, forecast: np.ndarray) -> np.ndarray:
-        """Reverse the transformation applied to the data prior to fitting the QRF.
-
-        Args:
-            forecast: Calibrated forecast.
-        Returns:
-            forecast: Forecast with the transformation reversed.
-        """
-        if self.transformation:
-            if self.transformation == "log":
-                forecast = np.exp(forecast) - self.pre_transform_addition
-            elif self.transformation == "log10":
-                forecast = 10 ** (forecast) - self.pre_transform_addition
-            elif self.transformation == "sqrt":
-                forecast = forecast**2 - self.pre_transform_addition
-            elif self.transformation == "cbrt":
-                forecast = forecast**3 - self.pre_transform_addition
-        return forecast
-
     def process(
         self,
         qrf_model: RandomForestQuantileRegressor,
@@ -885,7 +893,9 @@ class ApplyQuantileRegressionRandomForests(PostProcessingPlugin):
         calibrated_forecast = qrf_model.predict(
             feature_values, quantiles=self.quantiles, interpolation="linear"
         )
-        calibrated_forecast = self._reverse_transformation(calibrated_forecast)
+        calibrated_forecast = reverse_transformation(
+            calibrated_forecast, self.transformation, self.pre_transform_addition
+        )
         calibrated_forecast = calibrated_forecast.astype(np.float32, copy=False)
 
         return calibrated_forecast
