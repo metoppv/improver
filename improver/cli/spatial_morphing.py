@@ -29,7 +29,7 @@ def process(
     morphing_method: str = "google_film",
     apply_suppression: bool = False,
     suppression_config: cli.inputjson = None,
-    suppression_stages: cli.comma_separated_list = None,
+    suppression_stages: cli.comma_separated_list = ("all",),
 ):
     """Apply spatial morphing between forecast sources at a fixed validity time.
 
@@ -99,8 +99,8 @@ def process(
         suppression_stages (list or None):
             Optional comma-separated list of stages to run when suppression is
             enabled. Supported values are weak_signal, convective, upper_tail, and
-            all. If omitted, all stages run. An explicitly empty list is invalid
-            when suppression is enabled.
+            all. If omitted, all stages run. When suppression is enabled, a list
+            with no stage names (for example, "" or ",") is invalid.
 
     Returns:
         Cube:

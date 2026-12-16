@@ -220,10 +220,27 @@ def test_init_invalid_morphing_method():
         SpatialMorphing(forecast_period=22500, cluster_number=0, morphing_method="bad")
 
 
+def test_init_selects_all_stages_when_suppression_is_enabled():
+    """Enabling suppression without a stage list selects all stages."""
+    plugin = SpatialMorphing(
+        forecast_period=22500,
+        cluster_number=0,
+        apply_suppression=True,
+    )
+
+    assert plugin._suppression_plugin.suppression_stages == (
+        "weak_signal",
+        "convective",
+        "upper_tail",
+    )
+
+
 @pytest.mark.parametrize("suppression_stages", [[], ("", " ")])
 def test_init_rejects_empty_stages_when_suppression_is_enabled(suppression_stages):
     """Raise an error if suppression is enabled with an empty stage list."""
-    with pytest.raises(ValueError, match="suppression_stages must not be empty"):
+    with pytest.raises(
+        ValueError, match="suppression_stages must contain at least one stage name"
+    ):
         SpatialMorphing(
             forecast_period=22500,
             cluster_number=0,
@@ -1568,6 +1585,12 @@ def test_process_applies_weak_signal_suppression_for_transition(mock_morph):
 # ============================================================================
 # SpatialMorphingSuppression process tests
 # ============================================================================
+
+
+def test_suppression_rejects_unknown_stage_with_all():
+    """Requesting all stages must not hide an unsupported stage name."""
+    with pytest.raises(ValueError, match="Unsupported suppression stage: typo"):
+        SpatialMorphingSuppression(suppression_stages=("all", "typo"))
 
 
 def test_suppression_process_returns_unchanged_copy_when_no_stages_requested():
