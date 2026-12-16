@@ -47,6 +47,14 @@ class SimpleAggregation(StrEnum):
         threshold_transform keyword.
         """
         result = getattr(values.groupby(by, sort=False), self.value)()
+        # Pandas 3.1 can promote float32 group means to float64. Preserve the
+        # input float dtype to avoid extra memory use, but keep integer means fractional.
+        if (
+            self is SimpleAggregation.MEAN
+            and result.dtype != values.dtype
+            and pd.api.types.is_float_dtype(values.dtype)
+        ):
+            return result.astype(values.dtype)
         # The std of identical values is NaN, which is treated as zero.
         return result.fillna(0) if self is SimpleAggregation.STD else result
 

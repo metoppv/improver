@@ -575,6 +575,8 @@ def amend_expected_forecast_df(
                     for aggregation in spec.aggregations:
                         name = f"{cf_name}_{aggregation}"
                         diagnostic[name] = grouped.transform(str(aggregation))
+                        if str(aggregation) == "mean":
+                            diagnostic[name] = diagnostic[name].astype(np.float32)
                         if str(aggregation) == "std":
                             diagnostic[name] = diagnostic[name].fillna(0)
                         columns.append(name)
@@ -1069,9 +1071,15 @@ def test_load_reduces_independent_members_and_duplicates(tmp_path, representatio
         training_length=2,
         experiments=["latestblend", "recentblend", "recentblend"],
     )
-    with pytest.warns(UserWarning, match="duplicate forecast/member keys") as warnings:
+    duplicate_warning = "duplicate forecast/member keys"
+    with pytest.warns(UserWarning, match=duplicate_warning) as warnings:
         forecast, _, _ = loader([forecast_path, truth_path])
-    assert len(warnings) == 2
+    duplicate_count = sum(
+        issubclass(warning.category, UserWarning)
+        and duplicate_warning in str(warning.message)
+        for warning in warnings
+    )
+    assert duplicate_count == 2
     assert len(forecast) == 1
     np.testing.assert_allclose(
         forecast[
