@@ -369,29 +369,6 @@ def reduce_aggregation(
     return reduced
 
 
-def add_aggregation(
-    df: pd.DataFrame,
-    variable_name: str,
-    aggregation: Aggregation,
-    transformation: Optional[str] = None,
-    pre_transform_addition: np.float32 = 0,
-    unique_site_id_keys: Union[list[str], str] = "wmo_id",
-) -> pd.DataFrame:
-    """Add a column "<variable_name>_<aggregation>" holding the aggregation, repeated
-    for each row of the forecast key. See reduce_aggregation for the arguments."""
-    reduced = reduce_aggregation(
-        df,
-        variable_name,
-        aggregation,
-        transformation,
-        pre_transform_addition,
-        unique_site_id_keys,
-    )
-    index = pd.MultiIndex.from_frame(df[get_forecast_key_columns(unique_site_id_keys)])
-    df[f"{variable_name}_{aggregation}"] = reduced.reindex(index).to_numpy()
-    return df
-
-
 def add_time_feature(df: pd.DataFrame, feature: TimeFeature) -> pd.DataFrame:
     """Add a column computed from the "time" column of the DataFrame.
 
@@ -591,10 +568,18 @@ def prepare_diagnostic_features(
     return df.reset_index(drop=True)
 
 
-def finalise_forecast_features(
-    df: pd.DataFrame, features: QRFFeatures
-) -> tuple[pd.DataFrame, list[str]]:
-    """Add time features to reduced diagnostic tables and check model columns."""
+def finalise_forecast_features(df: pd.DataFrame, features: QRFFeatures) -> pd.DataFrame:
+    """Add time features to reduced diagnostic tables and check model columns.
+
+    Args:
+        df: DataFrame with one row per forecast key, containing the features
+            produced by prepare_diagnostic_features and any ancillary features.
+        features: Features to be used for QRF.
+    Returns:
+        df: DataFrame with the time features added.
+    Raises:
+        ValueError: If any of the model's feature columns is missing.
+    """
     for time_feature in features.time_features:
         df = add_time_feature(df, time_feature)
     missing = [
@@ -604,32 +589,6 @@ def finalise_forecast_features(
         raise ValueError(
             f"Features are not present in the forecast DataFrame: {missing}."
         )
-    return df, features.all_feature_column_names
-
-
-def sanitise_forecast_dataframe(
-    df: pd.DataFrame, features: QRFFeatures
-) -> pd.DataFrame:
-    """Sanitise the forecast DataFrame by removing columns that are no longer
-    required. Following the computation of e.g. the mean or standard deviation,
-    the original feature can be removed. The column over which the mean or
-    standard deviation has been computed (e.g. the percentile or realization column)
-    is also removed.
-
-    Args:
-        df: Input DataFrame, potentially including some computed features.
-        features: Features to be used for QRF.
-    """
-    representation_name = [n for n in ["percentile", "realization"] if n in df.columns][
-        0
-    ]
-    # Subset the dataframe by the first value of the representation column
-    # and drop the representation column and any features where the original variable
-    # is no longer required. This reduces the size of the DataFrame e.g. if there are
-    # 3 percentiles initially, the subsetted dataframe will be 1/3 of the size.
-    cols_to_drop = {representation_name, *features.ensemble_diagnostic_names}
-    keep_cols = [c for c in df.columns if c not in cols_to_drop]
-    df = df.loc[df[representation_name] == df[representation_name].iloc[0], keep_cols]
     return df
 
 
@@ -661,64 +620,6 @@ def _drop_nans_from_forecast_df(
             "forecast data has been removed after dropping NaNs. Please check "
             "the input data and feature configuration."
         )
-
-
-def prep_features_from_config(
-    df: pd.DataFrame,
-    features: QRFFeatures,
-    transformation: Optional[str] = None,
-    pre_transform_addition: np.float32 = 0,
-    unique_site_id_keys: Union[list[str], str] = "wmo_id",
-) -> tuple[pd.DataFrame, list[str]]:
-    """Prepare the features as required and return the expected column names that
-    will be used as features with the QRF.
-
-    Args:
-        df: Input DataFrame.
-        features: Features to be used for QRF.
-        transformation: Transformation to be applied to the data before fitting. This
-            is only used when computing members_below or members_above features.
-        pre_transform_addition: Value to be added before transformation. This is only
-            used when computing members_below or members_above features.
-        unique_site_id_keys: The names of the coordinates that uniquely identify
-            each site, e.g. "wmo_id" or ["latitude", "longitude"].
-    Returns:
-        Processed DataFrame and a list of expected column names that will be used as
-        features with the QRF.
-    Raises:
-        ValueError: If a diagnostic, static feature or location feature is not
-        present in the DataFrame e.g. "surface temperature".
-    """
-    if isinstance(unique_site_id_keys, str):
-        unique_site_id_keys = [unique_site_id_keys]
-
-    required_columns = [
-        *features.diagnostic_names,
-        *features.ancillaries,
-        *features.location_feature_names,
-    ]
-    for column in required_columns:
-        if column not in df.columns:
-            msg = f"Feature '{column}' is not present in the forecast DataFrame."
-            raise ValueError(msg)
-
-    if features.ensemble_diagnostics and "percentile" in df.columns:
-        quantile_check(df)
-
-    for diagnostic in features.ensemble_diagnostics:
-        for aggregation in diagnostic.aggregations:
-            df = add_aggregation(
-                df,
-                diagnostic.name,
-                aggregation,
-                transformation=transformation,
-                pre_transform_addition=pre_transform_addition,
-                unique_site_id_keys=unique_site_id_keys,
-            )
-    for time_feature in features.time_features:
-        df = add_time_feature(df, time_feature)
-
-    return df, features.all_feature_column_names
 
 
 def _check_valid_transformation(transformation: str):
@@ -842,19 +743,18 @@ class TrainQuantileRegressionRandomForests(BasePlugin):
         self,
         forecast_df: pd.DataFrame,
         truth_df: pd.DataFrame,
-        *,
-        features_prepared: bool = False,
     ) -> RandomForestQuantileRegressor:
         """Train a quantile regression random forests model.
 
         Args:
             forecast_df:
-                DataFrame containing the forecast information and features.
+                DataFrame containing the forecast information and features, with
+                one row per forecast key. The diagnostics must already be reduced
+                and the target diagnostic transformed, as done by
+                prepare_diagnostic_features.
             truth_df:
                 Cube containing the truths. The truths should have the same validity
                 times as the forecasts.
-            features_prepared: Whether diagnostics were already transformed and
-                reduced to one row per forecast key by the input adapter.
 
         References:
             Johnson. (2024). quantile-forest: A Python Package for Quantile
@@ -874,30 +774,14 @@ class TrainQuantileRegressionRandomForests(BasePlugin):
 
         """
         if self.transformation:
-            if not features_prepared:
-                forecast_df.loc[:, self.target_name] = apply_transformation(
-                    forecast_df[self.target_name],
-                    self.transformation,
-                    self.pre_transform_addition,
-                )
             truth_df.loc[:, "ob_value"] = apply_transformation(
                 truth_df["ob_value"],
                 self.transformation,
                 self.pre_transform_addition,
             )
 
-        if features_prepared:
-            forecast_df, feature_column_names = finalise_forecast_features(
-                forecast_df, self.features
-            )
-        else:
-            forecast_df, feature_column_names = prep_features_from_config(
-                forecast_df,
-                self.features,
-                transformation=self.transformation,
-                pre_transform_addition=self.pre_transform_addition,
-                unique_site_id_keys=self.unique_site_id_keys,
-            )
+        forecast_df = finalise_forecast_features(forecast_df, self.features)
+        feature_column_names = self.features.all_feature_column_names
         merge_columns = [*self.unique_site_id_keys, "time"]
         _drop_nans_from_forecast_df(
             forecast_df,
@@ -905,8 +789,6 @@ class TrainQuantileRegressionRandomForests(BasePlugin):
             feature_column_names,
             self.valid_forecast_proportion,
         )
-        if not features_prepared:
-            forecast_df = sanitise_forecast_dataframe(forecast_df, self.features)
 
         combined_df = forecast_df.merge(
             truth_df[merge_columns + ["ob_value"]], on=merge_columns, how="inner"
@@ -979,51 +861,22 @@ class ApplyQuantileRegressionRandomForests(PostProcessingPlugin):
         self,
         qrf_model: RandomForestQuantileRegressor,
         forecast_df: pd.DataFrame,
-        *,
-        features_prepared: bool = False,
     ) -> np.ndarray:
         """Apply a quantile regression random forests model.
 
         Args:
             qrf_model: A trained QRF model.
-            forecast_df: DataFrame containing the forecast information and features.
-            features_prepared: Whether diagnostics were already transformed and
-                reduced to one row per forecast key by the input adapter.
+            forecast_df: DataFrame containing the forecast information and features,
+                with one row per forecast key. The diagnostics must already be
+                reduced and the target diagnostic transformed, as done by
+                prepare_diagnostic_features.
 
         Returns:
             Calibrated forecast as a numpy array.
 
         """
-        for diagnostic in self.features.ensemble_diagnostics:
-            # Transform the feature cube data if a transformation is specified.
-            if (
-                self.transformation
-                and not features_prepared
-                and {SimpleAggregation.MEAN, SimpleAggregation.STD}.intersection(
-                    diagnostic.aggregations
-                )
-                and self.target_name in forecast_df.columns
-            ):
-                forecast_df.loc[:, self.target_name] = apply_transformation(
-                    forecast_df[self.target_name],
-                    self.transformation,
-                    self.pre_transform_addition,
-                )
-                break
-
-        if features_prepared:
-            forecast_df, feature_column_names = finalise_forecast_features(
-                forecast_df, self.features
-            )
-        else:
-            forecast_df, feature_column_names = prep_features_from_config(
-                forecast_df,
-                self.features,
-                transformation=self.transformation,
-                pre_transform_addition=self.pre_transform_addition,
-                unique_site_id_keys=self.unique_site_id_keys,
-            )
-            forecast_df = sanitise_forecast_dataframe(forecast_df, self.features)
+        forecast_df = finalise_forecast_features(forecast_df, self.features)
+        feature_column_names = self.features.all_feature_column_names
         feature_values = np.array(forecast_df[feature_column_names])
         del forecast_df
 

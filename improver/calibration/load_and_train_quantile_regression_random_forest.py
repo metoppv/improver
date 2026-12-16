@@ -709,8 +709,6 @@ class PrepareAndTrainQRF(PostProcessingPlugin):
         forecast_df: pd.DataFrame,
         truth_df: pd.DataFrame,
         cube_inputs: Optional[iris.cube.CubeList] = None,
-        *,
-        features_prepared: bool = True,
     ) -> Optional[tuple[RandomForestQuantileRegressor, str, float]]:
         """Load input files and train a Quantile Regression Random Forest (QRF)
         model. This model can be applied later to calibrate the forecast. Two sources
@@ -718,12 +716,11 @@ class PrepareAndTrainQRF(PostProcessingPlugin):
         (to use in calibration). The model is output as a pickle file.
 
         Args:
-            forecast_df: DataFrame containing the forecast data.
+            forecast_df: DataFrame containing the forecast data, with one row per
+                forecast key as returned by LoadForTrainQRF. The loader must use the
+                same transformation settings as this plugin.
             truth_df: DataFrame containing the truth data.
             cube_inputs: List of cubes containing additional features.
-            features_prepared: Inputs have one row per forecast key as returned by
-                LoadForTrainQRF by default. Transformation settings must match that
-                loader. Set False only when supplying member-level data directly.
 
         Returns: A tuple containing:
             - The trained RandomForestQuantileRegressor model.
@@ -762,7 +759,7 @@ class PrepareAndTrainQRF(PostProcessingPlugin):
             pre_transform_addition=self.pre_transform_addition,
             unique_site_id_keys=self.unique_site_id_keys,
             **self.kwargs,
-        )(forecast_df, truth_df, features_prepared=features_prepared)
+        )(forecast_df, truth_df)
 
         # Create a tuple that returns the model, transformation and
         # pre_transform_addition to allow these to be saved together.

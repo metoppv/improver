@@ -401,7 +401,7 @@ class PrepareAndApplyQRF(PostProcessingPlugin):
             transformation=transformation,
             pre_transform_addition=pre_transform_addition,
             unique_site_id_keys=self.unique_site_id_keys,
-        )(qrf_model, df, features_prepared=True)
+        )(qrf_model, df)
         del df
 
         output_cube.data = np.broadcast_to(calibrated_forecast.T, output_cube.shape)

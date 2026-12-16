@@ -174,7 +174,7 @@ def process(
         pre_transform_addition=pre_transform_addition,
         unique_site_id_keys=unique_site_id_keys,
         **qrf_kwargs,
-    )(forecast_df, truth_df, cube_inputs, features_prepared=True)
+    )(forecast_df, truth_df, cube_inputs)
     if result == (None, None, None):
         return None
 

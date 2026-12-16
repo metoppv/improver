@@ -21,6 +21,9 @@ from improver.calibration.quantile_regression_random_forest import (
     TrainQuantileRegressionRandomForests,
 )
 from improver.synthetic_data.set_up_test_cubes import set_up_spot_variable_cube
+from improver_tests.calibration.quantile_regression_random_forests_calibration.helper_functions import (
+    reduce_member_frame,
+)
 
 pytest.importorskip("quantile_forest")
 
@@ -1672,11 +1675,15 @@ def test_prepare_and_train_qrf(
     if feature_config == {}:
         pytest.skip("No features to train on")
 
-    plugin_inputs = {
-        "forecast_df": forecast_df,
-        "truth_df": truth_df,
-        "features_prepared": False,
-    }
+    forecast_df = reduce_member_frame(
+        forecast_df,
+        QRFFeatures.from_dict(feature_config),
+        target_cf_name,
+        "log",
+        1,
+        site_id,
+    )
+    plugin_inputs = {"forecast_df": forecast_df, "truth_df": truth_df}
     if include_static:
         plugin_inputs["cube_inputs"] = iris.cube.CubeList([ancil_cube])
 
