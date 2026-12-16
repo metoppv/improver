@@ -5,6 +5,7 @@
 """Tests for the weighted-blending CLI."""
 
 import numpy as np
+import pytest
 
 from improver.cli.weighted_blending import process
 from improver.synthetic_data.set_up_test_cubes import set_up_variable_cube
@@ -47,9 +48,42 @@ def test_blend_with_member_specific_masks():
         fuzzy_length=2 * x_spacing,
     )
 
-    expected = [[10, 12.5, 15, 15, 15], [20, 20, 20, 15, 10]]
-    np.testing.assert_array_equal(result.coord("realization").points, [11, 7])
+    expected = {11: [10, 12.5, 15, 15, 15], 7: [20, 20, 20, 15, 10]}
+    assert set(result.coord("realization").points) == expected.keys()
     assert not np.ma.is_masked(result.data)
-    np.testing.assert_allclose(
-        result.data, np.repeat(np.array(expected)[:, None], 2, 1)
+    for member in result.slices_over("realization"):
+        member_id = member.coord("realization").points[0]
+        np.testing.assert_allclose(member.data, [expected[member_id]] * 2)
+
+
+@pytest.mark.parametrize("second_ids", [[41, 31], [41, 31, 21]])
+def test_pair_realizations_by_position(second_ids):
+    """Keep the first ensemble's IDs and pair members without sorting."""
+    data = np.arange(8, dtype=np.float32).reshape(2, 2, 2)
+    first = set_up_variable_cube(
+        data, realizations=[7, 11], attributes={MODEL_ID_ATTR: "model_a"}
     )
+    first.transpose([1, 0, 2])
+    second = set_up_variable_cube(
+        np.resize(data, (len(second_ids), 2, 2)) + 2,
+        realizations=second_ids,
+        attributes={MODEL_ID_ATTR: "model_b"},
+    )
+    kwargs = dict(
+        coordinate="model_configuration",
+        model_id_attr=MODEL_ID_ATTR,
+        cycletime="20171110T0000Z",
+        y0val=1,
+        ynval=1,
+        pair_realizations_by_position=True,
+    )
+
+    if len(second_ids) != 2:
+        with pytest.raises(ValueError, match="requires equal ensemble sizes"):
+            process(first, second, **kwargs)
+    else:
+        result = process(first, second, **kwargs)
+        np.testing.assert_array_equal(result.coord("realization").points, [7, 11])
+        assert result.coord_dims("realization") == (1,)
+        np.testing.assert_allclose(result.data, first.data + 1)
+        np.testing.assert_array_equal(second.coord("realization").points, second_ids)

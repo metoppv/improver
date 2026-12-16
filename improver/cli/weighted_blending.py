@@ -26,6 +26,7 @@ def process(
     record_run_attr: str = None,
     spatial_weights_from_mask=False,
     fuzzy_length=20000.0,
+    pair_realizations_by_position=False,
 ):
     """Runs weighted blending.
 
@@ -98,6 +99,10 @@ def process(
             integer. Assumes the grid spacing is the same in the x and y
             directions and raises an error if this is not true. See
             SpatiallyVaryingWeightsFromMask for more details.
+        pair_realizations_by_position (bool):
+            For a model blend of exactly two equally sized ensembles, pair
+            members in input order instead of matching realization IDs.
+            The output uses the first input's realization IDs.
 
     Returns:
         iris.cube.Cube:
@@ -128,6 +133,32 @@ def process(
         raise RuntimeError("model_id_attr must be specified for model blending")
     if record_run_attr is not None and model_id_attr is None:
         raise RuntimeError("model_id_attr must be specified for blend model recording")
+
+    if pair_realizations_by_position:
+        if "model" not in coordinate or len(cubes) != 2:
+            raise ValueError("Positional pairing requires a model blend of two cubes.")
+        reference, forecast = cubes
+        reference_coords = reference.coords("realization", dim_coords=True)
+        forecast_coords = forecast.coords("realization", dim_coords=True)
+        if not reference_coords or not forecast_coords:
+            raise ValueError("Positional pairing requires two realization dimensions.")
+        (reference_coord,) = reference_coords
+        (forecast_coord,) = forecast_coords
+        if len(reference_coord.points) != len(forecast_coord.points):
+            raise ValueError(
+                "Positional pairing requires equal ensemble sizes: "
+                f"got {len(reference_coord.points)} and {len(forecast_coord.points)}."
+            )
+        (reference_axis,) = reference.coord_dims(reference_coord)
+        (forecast_axis,) = forecast.coord_dims(forecast_coord)
+        forecast = forecast.copy()
+        # Relabel without sorting or changing the order of the forecast members.
+        forecast.remove_coord(forecast_coord)
+        forecast.add_dim_coord(reference_coord.copy(), forecast_axis)
+        order = list(range(forecast.ndim))
+        order.insert(reference_axis, order.pop(forecast_axis))
+        forecast.transpose(order)
+        cubes = (reference, forecast)
 
     plugin = WeightAndBlend(
         coordinate,
