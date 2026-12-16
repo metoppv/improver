@@ -15,6 +15,7 @@ import pandas as pd
 
 if TYPE_CHECKING:
     import pyarrow as pa
+    import pyarrow.dataset as ds
 
 from improver import PostProcessingPlugin
 from improver.calibration import (
@@ -185,6 +186,7 @@ class LoadForTrainQRF(PostProcessingPlugin):
         columns: list[str],
         filters: list[list[tuple[str, str, object]]],
         schema: "pa.Schema",
+        observation_filter: Optional["ds.Expression"] = None,
     ) -> pd.DataFrame:
         """Read selected parquet data and normalise string site identifiers.
 
@@ -193,30 +195,67 @@ class LoadForTrainQRF(PostProcessingPlugin):
             columns: Columns to read from the parquet data.
             filters: Filters to apply while reading the parquet data.
             schema: Schema used to normalise the parquet column types.
+            observation_filter: Optional coarse site and validity-time predicate.
 
         Returns:
             DataFrame containing the selected, normalised parquet data.
         """
-        import pyarrow as pa
-        import pyarrow.compute as pc
+        import pyarrow.dataset as ds
         import pyarrow.parquet as pq
 
-        table = pq.read_table(path, columns=columns, filters=filters, schema=schema)
-
-        # Strip whitespace from string-valued unique site ID columns. This is
-        # to ensure that additional whitespace doesn't prevent sites from matching
-        # between different forecast inputs and between the forecast and truth data
-        # (e.g. "03003" vs "03003   ").
-
-        for key in self.unique_site_id_keys:
-            field_index = table.schema.get_field_index(key)
-            if field_index < 0:
-                continue
-            field = table.schema.field(field_index)
-            if pa.types.is_string(field.type) or pa.types.is_large_string(field.type):
-                trimmed = pc.utf8_trim_whitespace(table.column(field_index))
-                table = table.set_column(field_index, field.name, trimmed)
+        predicate = pq.filters_to_expression(filters)
+        if observation_filter is not None:
+            predicate = predicate & observation_filter
+        projection = {
+            column: self._site_key_expression(column, schema)
+            if column in self.unique_site_id_keys
+            else ds.field(column)
+            for column in columns
+        }
+        table = ds.dataset(
+            path, format="parquet", partitioning="hive", schema=schema
+        ).to_table(columns=projection, filter=predicate)
         return table.to_pandas()
+
+    @staticmethod
+    def _site_key_expression(key: str, schema: "pa.Schema") -> "ds.Expression":
+        """Use the same site identifier normalisation in projections and filters."""
+        import pyarrow as pa
+        import pyarrow.compute as pc
+        import pyarrow.dataset as ds
+
+        field = ds.field(key)
+        dtype = schema.field(key).type
+        if pa.types.is_string(dtype) or pa.types.is_large_string(dtype):
+            return pc.utf8_trim_whitespace(field)
+        return field
+
+    def _observation_filter(
+        self, truth_df: pd.DataFrame, schema: "pa.Schema"
+    ) -> Optional["ds.Expression"]:
+        """Build independent membership predicates, not an exact site/time match."""
+        import pyarrow as pa
+        import pyarrow.dataset as ds
+
+        keys = self.unique_site_id_keys
+        valid = truth_df.dropna(subset=["ob_value", *keys])
+        if valid.empty:
+            return None
+
+        time_type = schema.field("time").type
+        times = pa.array(valid["time"].unique(), type=time_type)
+        # Parquet statistics can use a different timestamp unit or timezone spelling.
+        predicate = ds.field("time").cast(time_type).isin(times)
+        for key in keys:
+            dtype = schema.field(key).type
+            # Ancillary joins can round floating-point site keys before truth matching.
+            if self.features.ancillaries and pa.types.is_floating(dtype):
+                continue
+            field = self._site_key_expression(key, schema)
+            values = pa.array(valid[key].unique(), type=dtype)
+            # Retain null forecast keys for the existing key validation.
+            predicate = predicate & (field.is_null() | field.isin(values))
+        return predicate
 
     def _forecast_merge_columns(self, representation: Optional[str]) -> list[str]:
         columns = [
@@ -258,8 +297,11 @@ class LoadForTrainQRF(PostProcessingPlugin):
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
         """Read and reduce each forecast diagnostic before joining on forecast keys.
 
-        Truth observations are loaded without deduplication. Forecast duplicates
-        keep their first row with a warning; forecast keys are validated after filtering.
+        Truth observations are loaded first, without deduplication, to constrain the
+        target forecast scan. This assumes a common validity time for all members of
+        each forecast key. Exact site/time matching remains in training preparation.
+        Forecast duplicates keep their first row with a warning; forecast keys are
+        validated after filtering.
         Args:
             forecast_table_path: Path to the forecast parquet file.
             truth_table_path: Path to the truth parquet file.
@@ -278,6 +320,19 @@ class LoadForTrainQRF(PostProcessingPlugin):
             ValueError: If the truth parquet file does not contain the expected
                 fields.
         """
+        truth_filters = [[("diagnostic", "==", self.parquet_diagnostic_names[0])]]
+        truth_df = self._read_and_normalise_parquet(
+            truth_table_path,
+            filters=truth_filters,
+            schema=CalibrationSchemas.truth_schema(),
+            columns=self._truth_columns_to_load(),
+        )
+        if truth_df.empty:
+            raise OSError(
+                f"The requested filepath {truth_table_path} does not contain the "
+                f"requested contents: {truth_filters}"
+            )
+
         # build filters for parquet loading - forecast_reference_times and forecast_periods
         # TODO - move to functions
         forecast_reference_times = []
@@ -292,6 +347,7 @@ class LoadForTrainQRF(PostProcessingPlugin):
         parquet_files = sorted(Path(forecast_table_path).glob("**/*.parquet"))
         schema = CalibrationSchemas.forecast_schema(parquet_files)
         representation = "percentile" if "percentile" in schema.names else "realization"
+        observation_filter = self._observation_filter(truth_df, schema)
 
         forecast_df = None
         for parquet_diagnostic_name, cf_name, experiment in zip(
@@ -315,7 +371,16 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 filters=filters,
                 schema=schema,
                 columns=columns_to_load,
+                observation_filter=observation_filter if forecast_df is None else None,
             )
+            if df.empty and forecast_df is None and observation_filter is not None:
+                # Preserve the distinction between absent forecasts and no truth match.
+                df = self._read_and_normalise_parquet(
+                    forecast_table_path,
+                    filters=filters,
+                    schema=schema,
+                    columns=columns_to_load,
+                )
 
             if df.empty:
                 if forecast_df is None:
@@ -357,21 +422,6 @@ class LoadForTrainQRF(PostProcessingPlugin):
         # TODO - what is the index - is it helpful for the adding of features, can we reset earlier?
         forecast_df = forecast_df.reset_index(drop=True)
 
-        # Load truths from parquet file filtering by diagnostic.
-        filters = [[("diagnostic", "==", self.parquet_diagnostic_names[0])]]
-        truth_df = self._read_and_normalise_parquet(
-            truth_table_path,
-            filters=filters,
-            schema=CalibrationSchemas.truth_schema(),
-            columns=self._truth_columns_to_load(),
-        )
-
-        if truth_df.empty:
-            msg = (
-                f"The requested filepath {truth_table_path} does not contain the "
-                f"requested contents: {filters}"
-            )
-            raise IOError(msg)
         return forecast_df, truth_df
 
     def process(

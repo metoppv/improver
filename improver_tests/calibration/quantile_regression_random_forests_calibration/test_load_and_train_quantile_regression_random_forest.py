@@ -789,8 +789,6 @@ def test_load_for_qrf(
 
 def test_load_for_qrf_projects_columns_and_pushes_filters(tmp_path, monkeypatch):
     """Test that parquet reads project required columns and push down filters."""
-    import pyarrow.parquet as pq
-
     forecast_path, _, _ = _create_multi_site_forecast_parquet_file(
         tmp_path, representation="percentile"
     )
@@ -814,15 +812,20 @@ def test_load_for_qrf_projects_columns_and_pushes_filters(tmp_path, monkeypatch)
     )
 
     read_calls = []
-    original_read_table = pq.read_table
+    original_read = plugin._read_and_normalise_parquet
 
     def read_table_spy(path, *args, **kwargs):
         read_calls.append((path, kwargs.copy()))
-        return original_read_table(path, *args, **kwargs)
+        return original_read(path, *args, **kwargs)
 
-    monkeypatch.setattr(pq, "read_table", read_table_spy)
+    monkeypatch.setattr(plugin, "_read_and_normalise_parquet", read_table_spy)
     plugin([forecast_path, truth_path])
 
+    assert [path for path, _ in read_calls] == [
+        truth_path,
+        forecast_path,
+        forecast_path,
+    ]
     forecast_calls = [kwargs for path, kwargs in read_calls if path == forecast_path]
     truth_calls = [kwargs for path, kwargs in read_calls if path == truth_path]
 
@@ -865,6 +868,67 @@ def test_load_for_qrf_projects_columns_and_pushes_filters(tmp_path, monkeypatch)
     assert truth_calls[0]["filters"] == [
         [("diagnostic", "==", "temperature_at_screen_level")]
     ]
+    assert forecast_calls[0]["observation_filter"] is not None
+    assert forecast_calls[1]["observation_filter"] is None
+
+
+@pytest.mark.parametrize("site_keys", [["wmo_id"], ["wmo_id", "latitude"]])
+def test_load_prefilters_target_using_normalised_truth_keys(
+    tmp_path, monkeypatch, site_keys
+):
+    forecast_path, source, _ = _create_multi_site_forecast_parquet_file(
+        tmp_path, "percentile"
+    )
+    truth_path, truth = _create_multi_site_truth_parquet_file(tmp_path)
+    target = source.loc[source["diagnostic"] == "temperature_at_screen_level"].copy()
+    target.loc[0, "wmo_id"] = " 03001 "
+    later = target.copy()
+    for column in ("forecast_reference_time", "time"):
+        later[column] -= pd.Timedelta(days=1)
+    if "latitude" in site_keys:
+        # A string match alone must not retain this site.
+        target.loc[1, "wmo_id"] = "03001"
+    pd.concat([target, later]).to_parquet(
+        forecast_path / "forecast.parquet", index=False
+    )
+    valid = truth.loc[
+        (truth["diagnostic"] == "temperature_at_screen_level")
+        & (truth["wmo_id"] == "03001")
+    ].copy()
+    valid["wmo_id"] = "03001  "
+    invalid = valid.assign(wmo_id="03002", ob_value=np.nan)
+    pd.concat([valid, valid, invalid]).to_parquet(
+        truth_path / "truth.parquet", index=False
+    )
+    loader = LoadForTrainQRF(
+        feature_config={"air_temperature": ["mean"]},
+        parquet_diagnostic_names=["temperature_at_screen_level"],
+        cf_names=["air_temperature"],
+        forecast_periods="6",
+        cycletime="20170103T0000Z",
+        training_length=2,
+        experiments=["latestblend"],
+        unique_site_id_keys=site_keys,
+    )
+
+    forecast, truth, _ = loader([forecast_path, truth_path])
+
+    assert forecast["wmo_id"].tolist() == ["03001"]
+    assert forecast["time"].tolist() == pd.to_datetime(valid["time"], utc=True).tolist()
+    assert forecast["air_temperature_mean"].tolist() == [281.0]
+    assert truth["wmo_id"].tolist() == ["03001", "03001", "03002"]
+
+    monkeypatch.setattr(loader, "_observation_filter", lambda *_: None)
+    unfiltered, unfiltered_truth, _ = loader([forecast_path, truth_path])
+    prepare = PrepareAndTrainQRF(
+        {"air_temperature": ["mean"]}, "air_temperature", unique_site_id_keys=site_keys
+    )
+    expected = prepare.filter_bad_sites(unfiltered, unfiltered_truth)
+    actual = prepare.filter_bad_sites(forecast, truth)
+    for result, baseline in zip(actual, expected):
+        pd.testing.assert_frame_equal(
+            result.reset_index(drop=True), baseline.reset_index(drop=True)
+        )
 
 
 @pytest.mark.parametrize("representation", ["percentile", "realization"])
@@ -1258,6 +1322,13 @@ def test_load_for_qrf_mismatches(
             "percentile",
         ),
         (
+            "non_overlapping_truth_time",
+            _create_multi_site_forecast_parquet_file,
+            _create_multi_site_truth_parquet_file,
+            "6:18:6",
+            "percentile",
+        ),
+        (
             "missing_static_feature",
             _create_multi_site_forecast_parquet_file,
             _create_multi_site_truth_parquet_file,
@@ -1334,7 +1405,10 @@ def test_unexpected_loading(
     feature_config = {"air_temperature": ["mean", "std", "altitude"]}
 
     forecast_path, _, _ = forecast_creation(tmp_path, representation)
-    truth_path, _ = truth_creation(tmp_path)
+    truth_path, truth_source = truth_creation(tmp_path)
+    if exception == "non_overlapping_truth_time":
+        truth_source["time"] += pd.Timedelta(days=365)
+        truth_source.to_parquet(truth_path / "truth.parquet", index=False)
     file_paths = [forecast_path, truth_path]
 
     experiments = ["latestblend"]
@@ -1376,6 +1450,11 @@ def test_unexpected_loading(
     if exception == "non_matching_truth":
         with pytest.raises(IOError, match="The requested filepath"):
             plugin(file_paths)
+    elif exception == "non_overlapping_truth_time":
+        forecast, truth, cubes = plugin(file_paths)
+        prepare = PrepareAndTrainQRF(feature_config, "air_temperature")
+        with pytest.warns(UserWarning, match="No matching times"):
+            assert prepare(forecast, truth, cubes) == (None, None, None)
     elif exception == "missing_static_feature":
         feature_config = {
             "wind_speed": ["mean", "std"],
