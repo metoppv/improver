@@ -81,7 +81,8 @@ def process(
             Spatial morphing backend to use for transitions. Supported values are
             "google_film" (default) and "linear".
         apply_suppression (bool):
-            If True, apply the local suppression workflow to the morphed result.
+            If True, apply the local suppression workflow to the morphed result
+            during a transition. All stages run unless suppression_stages is set.
             This workflow is intended for precipitation-like fields only, because
             it uses wet-occurrence, local-concentration, and upper-tail intensity
             diagnostics that are meaningful for precipitation and not for general
@@ -96,10 +97,10 @@ def process(
             {"occurrence_threshold": 0.5, "maximum_suppression": 0.6,
             "sigmoid_clip_limit": 20.0}
         suppression_stages (list or None):
-            Optional comma-separated list of suppression stages to apply. Supported
-            values are weak_signal, convective, and upper_tail. These stages are
-            designed for precipitation diagnostics and are not generally suitable
-            for non-precipitation fields.
+            Optional comma-separated list of stages to run when suppression is
+            enabled. Supported values are weak_signal, convective, upper_tail, and
+            all. If omitted, all stages run. An explicitly empty list is invalid
+            when suppression is enabled.
 
     Returns:
         Cube:

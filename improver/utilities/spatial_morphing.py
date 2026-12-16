@@ -348,11 +348,12 @@ class SpatialMorphing(BasePlugin):
             morphing_method: Spatial morphing backend to use for transitions.
                 Supported values are "google_film" (default) and "linear".
             apply_suppression: If True, apply the local suppression workflow to the
-                morphed result.
+                morphed result during a transition.
             suppression_config: Optional dictionary of tuning parameters for the
                 local suppression workflow.
             suppression_stages: Optional list of suppression stages to apply. Supported
-                values are "weak_signal", "convective", and "upper_tail".
+                values are "weak_signal", "convective", "upper_tail", and "all".
+                When suppression is enabled, omitting this list runs all stages.
 
         Returns:
             None.
@@ -360,6 +361,7 @@ class SpatialMorphing(BasePlugin):
         Raises:
             ValueError: If transition_weights_scheme is not recognised.
             ValueError: If morphing_method is not recognised.
+            ValueError: If suppression is enabled with an explicitly empty stage list.
         """
         self.forecast_period = forecast_period
         self.cluster_number = cluster_number
@@ -382,6 +384,8 @@ class SpatialMorphing(BasePlugin):
         self.morphing_method = morphing_method
         self.apply_suppression = apply_suppression
         self.suppression_config = suppression_config
+        if apply_suppression and suppression_stages is None:
+            suppression_stages = ("all",)
         self.suppression_stages = suppression_stages
         # Keep suppression as a dedicated plugin so morphing orchestration and
         # suppression algorithms evolve independently.
@@ -389,6 +393,11 @@ class SpatialMorphing(BasePlugin):
             suppression_config=self.suppression_config,
             suppression_stages=self.suppression_stages,
         )
+        if apply_suppression and not self._suppression_plugin.suppression_stages:
+            raise ValueError(
+                "suppression_stages must not be empty when apply_suppression is True; "
+                "omit it to run all stages."
+            )
         self.expected_forecast_contributors: list[dict[str, Any]] = []
         self.actual_forecast_contributors: list[dict[str, Any]] = []
 

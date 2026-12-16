@@ -220,6 +220,18 @@ def test_init_invalid_morphing_method():
         SpatialMorphing(forecast_period=22500, cluster_number=0, morphing_method="bad")
 
 
+@pytest.mark.parametrize("suppression_stages", [[], ("", " ")])
+def test_init_rejects_empty_stages_when_suppression_is_enabled(suppression_stages):
+    """Raise an error if suppression is enabled with an empty stage list."""
+    with pytest.raises(ValueError, match="suppression_stages must not be empty"):
+        SpatialMorphing(
+            forecast_period=22500,
+            cluster_number=0,
+            apply_suppression=True,
+            suppression_stages=suppression_stages,
+        )
+
+
 def test_init_invalid_transition_weights_scheme():
     """Test invalid transition weight scheme raises a ValueError."""
     with pytest.raises(
