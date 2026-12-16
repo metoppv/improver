@@ -18,7 +18,10 @@ import numpy as np
 import pandas as pd
 
 from improver import BasePlugin, PostProcessingPlugin
-from improver.calibration.dataframe_utilities import quantile_check
+from improver.calibration.dataframe_utilities import (
+    REPRESENTATION_COLUMNS,
+    quantile_check,
+)
 from improver.constants import DAYS_IN_YEAR, HOURS_IN_DAY
 
 try:
@@ -458,7 +461,7 @@ def normalise_diagnostic_dataframe(
         )
 
     representations = [
-        column for column in ("percentile", "realization") if column in df.columns
+        column for column in REPRESENTATION_COLUMNS if column in df.columns
     ]
 
     # drop representation columns that have all null values
@@ -526,7 +529,7 @@ def prepare_diagnostic_features(
     # apply configured aggregations when this diagnostic is an ensemble feature
     diagnostic = features.get_ensemble_diagnostic(diagnostic_name)
     if diagnostic is not None:
-        representations = {"percentile", "realization"}.intersection(df.columns)
+        representations = set(REPRESENTATION_COLUMNS).intersection(df.columns)
         if not representations:
             raise ValueError(
                 f"Diagnostic '{diagnostic_name}' requires ensemble aggregation "
@@ -551,9 +554,7 @@ def prepare_diagnostic_features(
     # Keep one row per forecast key, retaining the metadata of the first row.
     key_columns = get_forecast_key_columns(unique_site_id_keys)
     df = df.drop_duplicates(key_columns, keep="first")
-    drop_columns = [
-        column for column in ("percentile", "realization") if column in df.columns
-    ]
+    drop_columns = [column for column in REPRESENTATION_COLUMNS if column in df.columns]
     # we no longer need the ensemble diagnostic source column
     if diagnostic_name not in features.deterministic_diagnostic_names:
         drop_columns.append(diagnostic_name)

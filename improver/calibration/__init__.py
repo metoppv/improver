@@ -32,98 +32,91 @@ if TYPE_CHECKING:
 iris.FUTURE.pandas_ndim = True
 
 
-class CalibrationSchemas:
-    """Create the PyArrow schemas used to read calibration Parquet datasets."""
+def forecast_schema(parquet_paths: Iterable[str | Path]) -> "pa.Schema":
+    """Build a forecast schema matching the representation in parquet files.
 
-    @staticmethod
-    def forecast_schema(parquet_paths: Iterable[str | Path]) -> "pa.Schema":
-        """Build a forecast schema matching the representation in parquet files.
+    The representation is determined by the first file containing either the
+    ``percentile`` or ``realization`` field, regardless of whether the field
+    contains non-null values. If both are present in that file, ``percentile``
+    is preferred.
 
-        The representation is determined by the first file containing either the
-        ``percentile`` or ``realization`` field, regardless of whether the field
-        contains non-null values. If both are present in that file, ``percentile``
-        is preferred.
+    Args:
+        parquet_paths: Paths to the forecast parquet files to inspect.
 
-        Args:
-            parquet_paths: Paths to the forecast parquet files to inspect.
+    Returns:
+        A PyArrow schema with either a percentile or realization field.
 
-        Returns:
-            A PyArrow schema with either a percentile or realization field.
-
-        Raises:
+    Raises:
         ValueError: If no parquet paths are supplied or no file contains either
             representation field.
-        """
-        import pyarrow as pa
-        import pyarrow.parquet as pq
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
 
-        paths = list(parquet_paths)
-        if not paths:
-            raise ValueError("Cannot determine forecast schema without parquet files.")
+    paths = list(parquet_paths)
+    if not paths:
+        raise ValueError("Cannot determine forecast schema without parquet files.")
 
-        representation = None
-        for path in paths:
-            schema_names = pq.ParquetFile(path).schema_arrow.names
-            # Stop once a file identifies the representation: inspecting every
-            # Parquet footer is very slow for these large datasets.
-            if "percentile" in schema_names:
-                representation = "percentile"
-                break
-            if "realization" in schema_names:
-                representation = "realization"
-                break
+    representation = None
+    for path in paths:
+        schema_names = pq.ParquetFile(path).schema_arrow.names
+        # Stop once a file identifies the representation: inspecting every
+        # Parquet footer is very slow for these large datasets.
+        if "percentile" in schema_names:
+            representation = "percentile"
+            break
+        if "realization" in schema_names:
+            representation = "realization"
+            break
 
-        if representation is None:
-            raise ValueError(
-                "Forecast parquet files contain neither 'percentile' nor "
-                "'realization' fields."
-            )
-
-        fields = []
-        if representation == "percentile":
-            fields.append(("percentile", pa.float64()))
-        elif representation == "realization":
-            fields.append(("realization", pa.int64()))
-
-        fields.extend(
-            [
-                ("forecast", pa.float32()),
-                ("altitude", pa.float32()),
-                ("blend_time", pa.timestamp("s", "utc")),
-                ("forecast_period", pa.duration("s")),
-                ("forecast_reference_time", pa.timestamp("s", "utc")),
-                ("latitude", pa.float32()),
-                ("longitude", pa.float32()),
-                ("time", pa.timestamp("s", "utc")),
-                ("wmo_id", pa.string()),
-                ("station_id", pa.string()),
-                ("cf_name", pa.string()),
-                ("units", pa.string()),
-                ("experiment", pa.string()),
-                ("period", pa.duration("s")),
-                ("height", pa.float32()),
-                ("diagnostic", pa.string()),
-            ]
+    if representation is None:
+        raise ValueError(
+            "Forecast parquet files contain neither 'percentile' nor "
+            "'realization' fields."
         )
-        return pa.schema(fields)
 
-    @staticmethod
-    def truth_schema() -> "pa.Schema":
-        """Return the PyArrow schema used to read truth parquet files."""
-        import pyarrow as pa
+    representation_type = pa.float64() if representation == "percentile" else pa.int64()
+    fields = [(representation, representation_type)]
 
-        return pa.schema(
-            [
-                ("diagnostic", pa.string()),
-                ("latitude", pa.float32()),
-                ("longitude", pa.float32()),
-                ("altitude", pa.float32()),
-                ("time", pa.timestamp("s", "utc")),
-                ("wmo_id", pa.string()),
-                ("station_id", pa.string()),
-                ("ob_value", pa.float32()),
-            ]
-        )
+    fields.extend(
+        [
+            ("forecast", pa.float32()),
+            ("altitude", pa.float32()),
+            ("blend_time", pa.timestamp("s", "utc")),
+            ("forecast_period", pa.duration("s")),
+            ("forecast_reference_time", pa.timestamp("s", "utc")),
+            ("latitude", pa.float32()),
+            ("longitude", pa.float32()),
+            ("time", pa.timestamp("s", "utc")),
+            ("wmo_id", pa.string()),
+            ("station_id", pa.string()),
+            ("cf_name", pa.string()),
+            ("units", pa.string()),
+            ("experiment", pa.string()),
+            ("period", pa.duration("s")),
+            ("height", pa.float32()),
+            ("diagnostic", pa.string()),
+        ]
+    )
+    return pa.schema(fields)
+
+
+def truth_schema() -> "pa.Schema":
+    """Return the PyArrow schema used to read truth parquet files."""
+    import pyarrow as pa
+
+    return pa.schema(
+        [
+            ("diagnostic", pa.string()),
+            ("latitude", pa.float32()),
+            ("longitude", pa.float32()),
+            ("altitude", pa.float32()),
+            ("time", pa.timestamp("s", "utc")),
+            ("wmo_id", pa.string()),
+            ("station_id", pa.string()),
+            ("ob_value", pa.float32()),
+        ]
+    )
 
 
 def treelite_packages_available():
@@ -713,7 +706,7 @@ def add_static_feature_from_cube_to_df(
 def add_feature_from_df_to_df(
     forecast_df: pd.DataFrame,
     feature_df: pd.DataFrame,
-    feature_name: str | list[str],
+    feature_names: str | list[str],
     possible_merge_columns: list[str],
     float_decimals: int = 4,
     validate: Optional[str] = None,
@@ -726,7 +719,7 @@ def add_feature_from_df_to_df(
     Args:
         forecast_df: DataFrame containing the forecast data.
         feature_df: DataFrame containing the feature data.
-        feature_name: Name or names of the features to be added in a single join.
+        feature_names: Name or names of the features to be added in a single join.
         possible_merge_columns: List of column names that can be used to merge
             the feature DataFrame to the forecast DataFrame.
         float_decimals: Number of decimal places to round float columns to
@@ -737,7 +730,8 @@ def add_feature_from_df_to_df(
         DataFrame with additional feature added.
     """
     merge_columns = [col for col in possible_merge_columns if col in feature_df.columns]
-    feature_names = [feature_name] if isinstance(feature_name, str) else feature_name
+    if isinstance(feature_names, str):
+        feature_names = [feature_names]
 
     # Select the required DataFrame subset using the merge_columns and dtypes.
     # Columns with any NaNs can not be converted to integers, and therefore are left

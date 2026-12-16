@@ -21,6 +21,7 @@ from improver.calibration import (
     add_static_feature_from_cube_to_df,
     add_warning_comment,
 )
+from improver.calibration.dataframe_utilities import REPRESENTATION_COLUMNS
 from improver.calibration.quantile_regression_random_forest import (
     ApplyQuantileRegressionRandomForests,
     QRFFeatures,
@@ -181,7 +182,7 @@ class PrepareAndApplyQRF(PostProcessingPlugin):
 
         representations = []
         for cube in cube_inputs:
-            for coord in ["percentile", "realization"]:
+            for coord in REPRESENTATION_COLUMNS:
                 if cube.coords(coord):
                     representations.append(coord)
                     break

@@ -17,10 +17,10 @@ import pytest
 from iris.cube import CubeList
 
 from improver.calibration import (
-    CalibrationSchemas,
     add_feature_from_df_to_df,
     add_static_feature_from_cube_to_df,
     add_warning_comment,
+    forecast_schema,
     get_common_wmo_ids,
     get_training_period_cycles,
     identify_parquet_type,
@@ -66,7 +66,7 @@ def test_calibration_forecast_schema_matches_parquet_representation(
     path = tmp_path / "forecast.parquet"
     pq.write_table(pa.table(fields), path)
 
-    schema = CalibrationSchemas.forecast_schema([path])
+    schema = forecast_schema([path])
 
     assert ("percentile" in schema.names) == (
         representation in ("percentile", "all_null_percentile")
@@ -88,7 +88,7 @@ def test_calibration_forecast_schema_rejects_missing_representation(tmp_path):
     )
 
     with pytest.raises(ValueError, match="neither 'percentile' nor 'realization'"):
-        CalibrationSchemas.forecast_schema([path])
+        forecast_schema([path])
 
 
 @pytest.mark.skipif(not pyarrow_installed, reason="pyarrow not installed")
@@ -113,7 +113,7 @@ def test_calibration_forecast_schema_uses_first_representation_found(tmp_path):
         realization_path,
     )
 
-    schema = CalibrationSchemas.forecast_schema(
+    schema = forecast_schema(
         [no_representation_path, percentile_path, realization_path]
     )
 
@@ -141,7 +141,7 @@ def test_calibration_forecast_schema_prefers_percentile_when_both_are_present(
         path,
     )
 
-    schema = CalibrationSchemas.forecast_schema([path])
+    schema = forecast_schema([path])
 
     assert "percentile" in schema.names
     assert "realization" not in schema.names

@@ -8,6 +8,7 @@ from typing import Optional, Union
 
 import pandas as pd
 
+from improver.calibration.dataframe_utilities import REPRESENTATION_COLUMNS
 from improver.calibration.quantile_regression_random_forest import (
     QRFFeatures,
     get_forecast_key_columns,
@@ -43,7 +44,7 @@ def reduce_member_frame(
         DataFrame with one row per forecast key.
     """
     key_columns = get_forecast_key_columns(unique_site_id_keys)
-    representations = [c for c in ("percentile", "realization") if c in df.columns]
+    representations = [c for c in REPRESENTATION_COLUMNS if c in df.columns]
     diagnostics = [name for name in features.diagnostic_names if name in df.columns]
     metadata = [
         column

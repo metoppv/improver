@@ -20,12 +20,13 @@ if TYPE_CHECKING:
 
 from improver import PostProcessingPlugin
 from improver.calibration import (
-    CalibrationSchemas,
     add_feature_from_df_to_df,
     add_static_feature_from_cube_to_df,
+    forecast_schema,
     get_training_period_cycles,
     identify_parquet_type,
     split_netcdf_parquet_pickle,
+    truth_schema,
 )
 from improver.calibration.quantile_regression_random_forest import (
     QRFFeatures,
@@ -433,11 +434,11 @@ class LoadForTrainQRF(PostProcessingPlugin):
         truth_df = self._read_dataset(
             truth_table_path,
             filters=self._truth_filters,
-            schema=CalibrationSchemas.truth_schema(),
+            schema=truth_schema(),
             columns=self._truth_columns_to_load(),
         )
         parquet_files = sorted(Path(forecast_table_path).glob("**/*.parquet"))
-        schema = CalibrationSchemas.forecast_schema(parquet_files)
+        schema = forecast_schema(parquet_files)
 
         if truth_df.empty:
             # Missing forecasts mean there is nothing to train with, whatever the
