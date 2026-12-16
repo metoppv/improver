@@ -212,10 +212,28 @@ class LoadForTrainQRF(PostProcessingPlugin):
             else ds.field(column)
             for column in columns
         }
-        table = ds.dataset(
-            path, format="parquet", partitioning="hive", schema=schema
-        ).to_table(columns=projection, filter=predicate)
+        table = self._open_dataset(path, schema).to_table(
+            columns=projection, filter=predicate
+        )
         return table.to_pandas()
+
+    @staticmethod
+    def _open_dataset(path: pathlib.Path | str, schema: "pa.Schema") -> "ds.Dataset":
+        import pyarrow.dataset as ds
+
+        return ds.dataset(path, format="parquet", partitioning="hive", schema=schema)
+
+    def _has_rows(
+        self,
+        path: pathlib.Path | str,
+        filters: list[list[tuple[str, str, object]]],
+        schema: "pa.Schema",
+    ) -> bool:
+        """Check whether any rows satisfy the filters, without loading the data."""
+        import pyarrow.parquet as pq
+
+        dataset = self._open_dataset(path, schema)
+        return dataset.count_rows(filter=pq.filters_to_expression(filters)) > 0
 
     @staticmethod
     def _site_key_expression(key: str, schema: "pa.Schema") -> "ds.Expression":
@@ -248,8 +266,8 @@ class LoadForTrainQRF(PostProcessingPlugin):
         predicate = ds.field("time").cast(time_type).isin(times)
         for key in keys:
             dtype = schema.field(key).type
-            # Ancillary joins can round floating-point site keys before truth matching.
-            if self.features.ancillaries and pa.types.is_floating(dtype):
+            # Float site keys may be rounded before the final truth match.
+            if pa.types.is_floating(dtype):
                 continue
             field = self._site_key_expression(key, schema)
             values = pa.array(valid[key].unique(), type=dtype)
@@ -298,7 +316,8 @@ class LoadForTrainQRF(PostProcessingPlugin):
         """Read and reduce each forecast diagnostic before joining on forecast keys.
 
         Truth observations are loaded first, without deduplication, to constrain the
-        target forecast scan. This assumes a common validity time for all members of
+        forecast scans. If the target forecast is absent, (None, None) is returned
+        even when the truth is empty. This assumes a common validity time for all members of
         each forecast key. Exact site/time matching remains in training preparation.
         Forecast duplicates keep their first row with a warning; forecast keys are
         validated after filtering.
@@ -313,6 +332,8 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 - DataFrame containing the truth data.
 
         Raises:
+            OSError: If the target forecast is present but the truth parquet file
+                contains no data for the target diagnostic.
             ValueError: If the forecast parquet file does not contain the expected
                 fields. Either "percentile" or "realization".
             ValueError: If the forecast parquet file does not contain the expected
@@ -327,12 +348,6 @@ class LoadForTrainQRF(PostProcessingPlugin):
             schema=CalibrationSchemas.truth_schema(),
             columns=self._truth_columns_to_load(),
         )
-        if truth_df.empty:
-            raise OSError(
-                f"The requested filepath {truth_table_path} does not contain the "
-                f"requested contents: {truth_filters}"
-            )
-
         # build filters for parquet loading - forecast_reference_times and forecast_periods
         # TODO - move to functions
         forecast_reference_times = []
@@ -347,13 +362,8 @@ class LoadForTrainQRF(PostProcessingPlugin):
         parquet_files = sorted(Path(forecast_table_path).glob("**/*.parquet"))
         schema = CalibrationSchemas.forecast_schema(parquet_files)
         representation = "percentile" if "percentile" in schema.names else "realization"
-        observation_filter = self._observation_filter(truth_df, schema)
-
-        forecast_df = None
-        for parquet_diagnostic_name, cf_name, experiment in zip(
-            self.parquet_diagnostic_names, self.cf_names, self.experiments
-        ):
-            filters = [
+        diagnostic_filters = [
+            [
                 [
                     ("diagnostic", "==", parquet_diagnostic_name),
                     ("forecast_reference_time", "in", forecast_reference_times),
@@ -361,7 +371,26 @@ class LoadForTrainQRF(PostProcessingPlugin):
                     ("experiment", "==", experiment),
                 ]
             ]
+            for parquet_diagnostic_name, experiment in zip(
+                self.parquet_diagnostic_names, self.experiments
+            )
+        ]
 
+        if truth_df.empty:
+            # Missing forecasts mean there is nothing to train with, whatever the
+            # truth contains. Only raise if forecasts exist but there is no truth.
+            if not self._has_rows(forecast_table_path, diagnostic_filters[0], schema):
+                return None, None
+            raise OSError(
+                f"The requested filepath {truth_table_path} does not contain the "
+                f"requested contents: {truth_filters}"
+            )
+        observation_filter = self._observation_filter(truth_df, schema)
+
+        forecast_df = None
+        for filters, parquet_diagnostic_name, cf_name in zip(
+            diagnostic_filters, self.parquet_diagnostic_names, self.cf_names
+        ):
             columns_to_load = self._forecast_columns_to_load(
                 representation=representation, is_first_file=forecast_df is None
             )
@@ -371,24 +400,26 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 filters=filters,
                 schema=schema,
                 columns=columns_to_load,
-                observation_filter=observation_filter if forecast_df is None else None,
+                observation_filter=observation_filter,
             )
-            if df.empty and forecast_df is None and observation_filter is not None:
-                # Preserve the distinction between absent forecasts and no truth match.
-                df = self._read_and_normalise_parquet(
-                    forecast_table_path,
-                    filters=filters,
-                    schema=schema,
-                    columns=columns_to_load,
-                )
 
             if df.empty:
+                # No forecasts to train with, whether the target diagnostic is absent
+                # or none of it matches the truth sites and validity times.
                 if forecast_df is None:
                     return None, None
-                msg = (
-                    "The requested parquet diagnostic name is not present in the "
-                    f"forecast parquet file: {parquet_diagnostic_name}."
-                )
+                if observation_filter is not None and self._has_rows(
+                    forecast_table_path, filters, schema
+                ):
+                    msg = (
+                        f"No rows of the parquet diagnostic {parquet_diagnostic_name} "
+                        "match the sites and validity times of the truth data."
+                    )
+                else:
+                    msg = (
+                        "The requested parquet diagnostic name is not present in the "
+                        f"forecast parquet file: {parquet_diagnostic_name}."
+                    )
                 raise ValueError(msg)
 
             df.rename(columns={"forecast": cf_name}, inplace=True)
@@ -491,7 +522,8 @@ class LoadForTrainQRF(PostProcessingPlugin):
 
         if forecast_df is None:
             msg = (
-                "The forecast parquet files are empty after filtering. "
+                "The forecast parquet files are empty after filtering, or contain no "
+                "sites and validity times matching the truth data. "
                 "Unable to train the Quantile Regression Random Forest model."
             )
             warnings.warn(msg)
