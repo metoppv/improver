@@ -134,32 +134,6 @@ def process(
     if record_run_attr is not None and model_id_attr is None:
         raise RuntimeError("model_id_attr must be specified for blend model recording")
 
-    if pair_realizations_by_position:
-        if "model" not in coordinate or len(cubes) != 2:
-            raise ValueError("Positional pairing requires a model blend of two cubes.")
-        reference, forecast = cubes
-        reference_coords = reference.coords("realization", dim_coords=True)
-        forecast_coords = forecast.coords("realization", dim_coords=True)
-        if not reference_coords or not forecast_coords:
-            raise ValueError("Positional pairing requires two realization dimensions.")
-        (reference_coord,) = reference_coords
-        (forecast_coord,) = forecast_coords
-        if len(reference_coord.points) != len(forecast_coord.points):
-            raise ValueError(
-                "Positional pairing requires equal ensemble sizes: "
-                f"got {len(reference_coord.points)} and {len(forecast_coord.points)}."
-            )
-        (reference_axis,) = reference.coord_dims(reference_coord)
-        (forecast_axis,) = forecast.coord_dims(forecast_coord)
-        forecast = forecast.copy()
-        # Relabel without sorting or changing the order of the forecast members.
-        forecast.remove_coord(forecast_coord)
-        forecast.add_dim_coord(reference_coord.copy(), forecast_axis)
-        order = list(range(forecast.ndim))
-        order.insert(reference_axis, order.pop(forecast_axis))
-        forecast.transpose(order)
-        cubes = (reference, forecast)
-
     plugin = WeightAndBlend(
         coordinate,
         weighting_method,
@@ -178,4 +152,5 @@ def process(
         spatial_weights=spatial_weights_from_mask,
         fuzzy_length=fuzzy_length,
         attributes_dict=attributes_config,
+        pair_realizations_by_position=pair_realizations_by_position,
     )

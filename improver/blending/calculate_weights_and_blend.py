@@ -151,7 +151,12 @@ class WeightAndBlend(PostProcessingPlugin):
         self, cube: Cube, weights: Cube, fuzzy_length: float
     ) -> Cube:
         """
-        Update weights using spatial information
+        Adjust blend weights for missing data and smooth across mask boundaries.
+
+        For a model blend with a realization dimension, use one set of spatial
+        weights for all members if their masks match. If the masks differ,
+        compute weights separately for each member so masked points and nearby
+        valid points are weighted using that member's own mask.
 
         Args:
             cube:
@@ -189,7 +194,9 @@ class WeightAndBlend(PostProcessingPlugin):
                         plugin(member, weights)
                         for member in cube.slices_over(realization)
                     ).merge_cube()
-                    # Iris merge can reorder realization points.
+                    # Iris merge can reorder realization points. Restore the
+                    # data cube's member order because weights are applied by
+                    # array position, not by realization ID.
                     if not np.array_equal(
                         member_weights.coord("realization").points, realization.points
                     ):
@@ -242,6 +249,7 @@ class WeightAndBlend(PostProcessingPlugin):
         spatial_weights: bool = False,
         fuzzy_length: float = 20000,
         attributes_dict: Optional[Dict[str, str]] = None,
+        pair_realizations_by_position: bool = False,
     ) -> Cube:
         """
         Merge a cubelist, calculate appropriate blend weights and compute the
@@ -284,6 +292,9 @@ class WeightAndBlend(PostProcessingPlugin):
                 SpatiallyVaryingWeightsFromMask for more details.
             attributes_dict:
                 Dictionary describing required changes to attributes after blending
+            pair_realizations_by_position:
+                For a model blend of two equal-sized ensembles, pair members in
+                input order using the first ensemble's realization IDs.
 
         Returns:
             Cube of blended data.
@@ -314,7 +325,11 @@ class WeightAndBlend(PostProcessingPlugin):
             model_id_attr=model_id_attr,
             record_run_attr=record_run_attr,
         )
-        cube = merger(cubelist, cycletime=cycletime)
+        cube = merger(
+            cubelist,
+            cycletime=cycletime,
+            pair_realizations_by_position=pair_realizations_by_position,
+        )
 
         if "model" in self.blend_coord:
             self.blend_coord = copy(MODEL_BLEND_COORD)
