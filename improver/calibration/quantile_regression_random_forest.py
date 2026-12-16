@@ -183,6 +183,21 @@ class QRFFeatures:
             diagnostics, location, time, ancillaries, deterministic diagnostics.
     """
 
+    # Planned transition from the JSON feature configuration to a YAML one.
+    #
+    # The JSON configuration is {variable: [feature, ...]}. It cannot say whether a
+    # "static" variable is an ancillary supplied by a cube, or a deterministic
+    # diagnostic supplied by the forecast data, so from_dict adds it to both
+    # ``ancillaries`` and ``deterministic_diagnostics``. Whichever source provides the
+    # variable is the one that is used.
+    #
+    # The YAML configuration will have an explicit section for each category (for
+    # example ancillaries, deterministic diagnostics, ensemble diagnostics with their
+    # aggregations, time features and location features), and a new ``from_yaml``
+    # method will replace ``from_json``. Each section will then populate only its own
+    # field, so the two fields below will no longer duplicate each other. They are
+    # kept separate now so that the rest of the code does not need to change when the
+    # YAML configuration is introduced.
     ancillaries: tuple[str, ...] = ()
     deterministic_diagnostics: tuple[str, ...] = ()
     ensemble_diagnostics: tuple[EnsembleDiagnostic, ...] = ()
@@ -227,6 +242,7 @@ class QRFFeatures:
             column_order=tuple(dict.fromkeys(order)),
         )
 
+    # To be replaced by a ``from_yaml`` method, see the note on the fields above.
     @classmethod
     def from_json(cls, path: str | Path) -> "QRFFeatures":
         with open(path) as file:
