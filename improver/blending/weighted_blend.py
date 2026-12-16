@@ -659,10 +659,10 @@ class WeightedBlendAcrossWholeDimension(PostProcessingPlugin):
             cube:
                 Cube to blend across the coord.
             weights:
-                Cube of blending weights. This will have 1 or 3 dimensions,
-                corresponding either to blend dimension on the input cube with or
-                without and additional 2 spatial dimensions. If None, the input cube
-                is blended with equal weights across the blending dimension.
+                Cube of blending weights over the blend dimension, optionally
+                with spatial dimensions and a realization dimension for
+                member-specific spatial weights. If None, the input cube is
+                blended with equal weights across the blending dimension.
 
         Returns:
             Containing the weighted blend across the chosen coordinate (typically

@@ -86,6 +86,8 @@ def process(
             spatially based on where there is masked data in the data we are
             blending. The spatial weights are calculated using the
             SpatiallyVaryingWeightsFromMask plugin.
+            When blending models with different masks across realizations,
+            spatial weights are calculated separately for each realization.
         fuzzy_length (float):
             When calculating spatially varying weights we can smooth the
             weights so that areas close to areas that are masked have lower

@@ -31,6 +31,7 @@ from improver.blending.weights import (
     ChooseWeightsLinear,
 )
 from improver.utilities.common_input_handle import as_cubelist
+from improver.utilities.cube_manipulation import sort_coord_in_cube
 from improver.utilities.spatial import (
     check_if_grid_is_equal_area,
     distance_to_number_of_grid_cells,
@@ -162,7 +163,8 @@ class WeightAndBlend(PostProcessingPlugin):
                 boundaries
 
         Returns:
-            Updated 3D cube of spatially-varying weights
+            Updated cube of spatially varying weights over the blend and grid
+            dimensions, plus realization if model masks differ between members.
         """
         check_if_grid_is_equal_area(cube)
         grid_cells = distance_to_number_of_grid_cells(
@@ -171,8 +173,34 @@ class WeightAndBlend(PostProcessingPlugin):
         plugin = SpatiallyVaryingWeightsFromMask(
             self.blend_coord, fuzzy_length=grid_cells
         )
-        weights = plugin(cube, weights)
-        return weights
+        if self.blend_coord == MODEL_BLEND_COORD and cube.coords(
+            "realization", dim_coords=True
+        ):
+            realization = cube.coord("realization")
+            (axis,) = cube.coord_dims(realization)
+            mask = np.ma.getmask(cube.data)
+            if mask.ndim:
+                member_masks = np.moveaxis(mask, axis, 0)
+                if any(
+                    not np.array_equal(member_mask, member_masks[0])
+                    for member_mask in member_masks[1:]
+                ):
+                    member_weights = CubeList(
+                        plugin(member, weights)
+                        for member in cube.slices_over(realization)
+                    ).merge_cube()
+                    # Iris merge can reorder realization points.
+                    if not np.array_equal(
+                        member_weights.coord("realization").points, realization.points
+                    ):
+                        member_weights = sort_coord_in_cube(
+                            member_weights,
+                            "realization",
+                            descending=realization.points[0] > realization.points[-1],
+                        )
+                    return member_weights
+
+        return plugin(cube, weights)
 
     def _remove_zero_weighted_slices(
         self, cube: Cube, weights: Cube
@@ -242,6 +270,8 @@ class WeightAndBlend(PostProcessingPlugin):
                 spatially based on where there is masked data in the data we are
                 blending. The spatial weights are calculated using the
                 SpatiallyVaryingWeightsFromMask plugin.
+                Model blends use separate spatial weights for each realization
+                when the masks differ between members.
             fuzzy_length:
                 When calculating spatially varying weights we can smooth the
                 weights so that areas close to areas that are masked have lower
