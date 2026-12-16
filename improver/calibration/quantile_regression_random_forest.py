@@ -10,6 +10,7 @@ import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import Optional, Union
 
@@ -36,9 +37,13 @@ class SimpleAggregation(StrEnum):
     MIN = "min"
     MAX = "max"
 
-    # All aggregations provide the same apply interface, but only MembersAbove / MembersBelow use additinoal kwargs (threshold_transform)
-    def apply(self, grouped, **_) -> pd.Series:
-        result = grouped.transform(self.value)
+    def apply(self, values: pd.Series, by: list[pd.Series], **_) -> pd.Series:
+        """Reduce values to one value per group of ``by``.
+
+        All aggregations share this interface, but only the member counts use the
+        threshold_transform keyword.
+        """
+        result = getattr(values.groupby(by, sort=False), self.value)()
         # The std of identical values is NaN, which is treated as zero.
         return result.fillna(0) if self is SimpleAggregation.STD else result
 
@@ -56,52 +61,52 @@ class Percentile:
     def __str__(self) -> str:
         return f"percentile_{self.percentile:g}"
 
-    # All aggregations provide the same apply interface, but only MembersAbove / MembersBelow use additinoal kwargs (threshold_transform)
-    def apply(self, grouped, **_) -> pd.Series:
-        dtype = grouped.obj.dtype
-        return grouped.transform(lambda x: x.quantile(self.percentile / 100)).astype(
-            dtype
-        )
+    def apply(self, values: pd.Series, by: list[pd.Series], **_) -> pd.Series:
+        quantile = values.groupby(by, sort=False).quantile(self.percentile / 100)
+        return quantile.astype(values.dtype)
 
 
 @dataclass(frozen=True)
-class MembersBelow:
-    """Count of members below the threshold."""
+class _MemberCount:
+    """Base for counts of members relative to a threshold."""
 
     threshold: float
+
+    def _is_counted(self, values: pd.Series, threshold: float) -> pd.Series:
+        raise NotImplementedError
+
+    def apply(
+        self,
+        values: pd.Series,
+        by: list[pd.Series],
+        threshold_transform: Callable = float,
+        **_,
+    ) -> pd.Series:
+        """threshold_transform converts the threshold into the data's space."""
+        counted = self._is_counted(values, threshold_transform(self.threshold))
+        return counted.groupby(by, sort=False).sum().astype(values.dtype)
+
+
+@dataclass(frozen=True)
+class MembersBelow(_MemberCount):
+    """Count of members below the threshold."""
 
     def __str__(self) -> str:
         return f"members_below_{self.threshold:g}"
 
-    def _count(self, x: pd.Series, threshold: float) -> int:
-        return (x < threshold).sum()
-
-    # All aggregations provide the same apply interface, but only MembersAbove / MembersBelow use additinoal kwargs (threshold_transform)
-    def apply(self, grouped, threshold_transform: Callable = float) -> pd.Series:
-        """threshold_transform converts the threshold into the data's space."""
-        threshold = threshold_transform(self.threshold)
-        dtype = grouped.obj.dtype
-        return grouped.transform(lambda x: self._count(x, threshold)).astype(dtype)
+    def _is_counted(self, values: pd.Series, threshold: float) -> pd.Series:
+        return values < threshold
 
 
 @dataclass(frozen=True)
-class MembersAbove:
+class MembersAbove(_MemberCount):
     """Count of members above the threshold."""
-
-    threshold: float
 
     def __str__(self) -> str:
         return f"members_above_{self.threshold:g}"
 
-    def _count(self, x: pd.Series, threshold: float) -> int:
-        return (x > threshold).sum()
-
-    # All aggregations provide the same apply interface, but only MembersAbove / MembersBelow use additinoal kwargs (threshold_transform)
-    def apply(self, grouped, threshold_transform: Callable = float) -> pd.Series:
-        """threshold_transform converts the threshold into the data's space."""
-        threshold = threshold_transform(self.threshold)
-        dtype = grouped.obj.dtype
-        return grouped.transform(lambda x: self._count(x, threshold)).astype(dtype)
+    def _is_counted(self, values: pd.Series, threshold: float) -> pd.Series:
+        return values > threshold
 
 
 Aggregation = SimpleAggregation | Percentile | MembersBelow | MembersAbove
@@ -313,6 +318,57 @@ def quantile_forest_package_available():
     return True
 
 
+def reduce_aggregation(
+    df: pd.DataFrame,
+    variable_name: str,
+    aggregation: Aggregation,
+    transformation: Optional[str] = None,
+    pre_transform_addition: np.float32 = 0,
+    unique_site_id_keys: Union[list[str], str] = "wmo_id",
+) -> pd.Series:
+    """Compute an aggregation of a variable over the ensemble, with one value for
+    each forecast reference time, forecast period and site.
+
+    The aggregation is computed over either the percentile or realization column,
+    depending upon which is available. When a percentile column is provided, the
+    expectation is that these percentiles are equally spaced between 0 and 100, so
+    that these percentiles can be treated as being equally likely.
+
+    Args:
+        df: Input DataFrame.
+        variable_name: Name of the variable to be aggregated.
+        aggregation: Aggregation to be computed.
+        transformation: Transformation that was applied to the data. This is only
+            used to transform the thresholds of members_below or members_above.
+        pre_transform_addition: Value added before the transformation. This is only
+            used to transform the thresholds of members_below or members_above.
+        unique_site_id_keys: The names of the coordinates that uniquely identify
+            each site, e.g. "wmo_id" or ["latitude", "longitude"].
+    Returns:
+        Series of the aggregated values, indexed by the forecast key columns in
+        order of first appearance.
+    Raises:
+        ValueError: If all computed values for the feature are NaN.
+    """
+    reduced = aggregation.apply(
+        df[variable_name],
+        [df[column] for column in get_forecast_key_columns(unique_site_id_keys)],
+        # Thresholds are transformed in the same way as the underlying data.
+        threshold_transform=partial(
+            apply_transformation,
+            transformation=transformation,
+            pre_transform_addition=pre_transform_addition,
+        ),
+    )
+    if reduced.isnull().all():
+        msg = (
+            f"All computed values for feature '{aggregation}' "
+            f"and variable '{variable_name}' are NaN."
+        )
+        raise ValueError(msg)
+    return reduced
+
+
 def add_aggregation(
     df: pd.DataFrame,
     variable_name: str,
@@ -321,60 +377,18 @@ def add_aggregation(
     pre_transform_addition: np.float32 = 0,
     unique_site_id_keys: Union[list[str], str] = "wmo_id",
 ) -> pd.DataFrame:
-    """Add a column holding an aggregation of a variable over the ensemble.
-
-    The aggregation is computed over either the percentile or realization column,
-    depending upon which is available, for each forecast reference time,
-    forecast period and site. When a percentile column is provided, the
-    expectation is that these percentiles are equally spaced between 0 and 100, so
-    that these percentiles can be treated as being equally likely.
-
-    Args:
-        df: Input DataFrame.
-        variable_name: Name of the variable to be aggregated.
-        aggregation: Aggregation to be computed.
-        transformation: Transformation to be applied to the data before fitting. This
-            is only used when computing members_below or members_above features.
-        pre_transform_addition: Value to be added before transformation. This is only
-            used when computing members_below or members_above features.
-        unique_site_id_keys: The names of the coordinates that uniquely identify
-            each site, e.g. "wmo_id" or ["latitude", "longitude"].
-    Returns:
-        df: DataFrame with the column "<variable_name>_<aggregation>" added.
-    Raises:
-        ValueError: If all computed values for the feature are NaN.
-    """
-    if isinstance(unique_site_id_keys, str):
-        unique_site_id_keys = [unique_site_id_keys]
-
-    # Transform the threshold the same way that the underlying data was
-    # If there is no transformation, then default to the function float(x), which leaves x unchanged
-    # Else apply the transformation to the threshold
-    threshold_transform_func = float
-    if transformation is not None:
-
-        def threshold_transform_func(threshold):
-            return apply_transformation(
-                threshold, transformation, pre_transform_addition
-            )
-
-    groupby_cols = [
-        *unique_site_id_keys,
-        "forecast_reference_time",
-        "forecast_period",
-    ]
-    column_name = f"{variable_name}_{aggregation}"
-    df[column_name] = aggregation.apply(
-        df.groupby(groupby_cols)[variable_name],
-        threshold_transform=threshold_transform_func,
+    """Add a column "<variable_name>_<aggregation>" holding the aggregation, repeated
+    for each row of the forecast key. See reduce_aggregation for the arguments."""
+    reduced = reduce_aggregation(
+        df,
+        variable_name,
+        aggregation,
+        transformation,
+        pre_transform_addition,
+        unique_site_id_keys,
     )
-
-    if df[column_name].isnull().all():
-        msg = (
-            f"All computed values for feature '{aggregation}' "
-            f"and variable '{variable_name}' are NaN."
-        )
-        raise ValueError(msg)
+    index = pd.MultiIndex.from_frame(df[get_forecast_key_columns(unique_site_id_keys)])
+    df[f"{variable_name}_{aggregation}"] = reduced.reindex(index).to_numpy()
     return df
 
 
@@ -523,8 +537,11 @@ def prepare_diagnostic_features(
     # validate forecast keys and representation, keep only first row in case of duplication and warn
     df = normalise_diagnostic_dataframe(df, diagnostic_name, unique_site_id_keys)
 
-    # if this is the calibration_target then apply a transformation, otherwise don't
-    if diagnostic_name == calibration_target_name:
+    # Only the calibration target is transformed. Member count thresholds are then
+    # transformed for the target only, so they stay in the space of the data.
+    if diagnostic_name != calibration_target_name:
+        transformation = None
+    else:
         df[diagnostic_name] = apply_transformation(
             df[diagnostic_name], transformation, pre_transform_addition
         )
@@ -540,8 +557,8 @@ def prepare_diagnostic_features(
             )
         if "percentile" in representations:
             quantile_check(df)
-        for aggregation in diagnostic.aggregations:
-            df = add_aggregation(
+        aggregated = {
+            f"{diagnostic_name}_{aggregation}": reduce_aggregation(
                 df,
                 diagnostic_name,
                 aggregation,
@@ -549,17 +566,29 @@ def prepare_diagnostic_features(
                 pre_transform_addition=pre_transform_addition,
                 unique_site_id_keys=unique_site_id_keys,
             )
+            for aggregation in diagnostic.aggregations
+        }
+    else:
+        aggregated = {}
 
-    # drop repeated aggregation values
-    # add_aggregation uses groupby(...).transform(...), which adds a column that is repeated for each group
-    df = df.drop_duplicates(get_forecast_key_columns(unique_site_id_keys), keep="first")
+    # Keep one row per forecast key, retaining the metadata of the first row.
+    key_columns = get_forecast_key_columns(unique_site_id_keys)
+    df = df.drop_duplicates(key_columns, keep="first")
     drop_columns = [
         column for column in ("percentile", "realization") if column in df.columns
     ]
     # we no longer need the ensemble diagnostic source column
     if diagnostic_name not in features.deterministic_diagnostic_names:
         drop_columns.append(diagnostic_name)
-    return df.drop(columns=drop_columns).reset_index(drop=True)
+    df = df.drop(columns=drop_columns)
+    if aggregated:
+        df = df.merge(
+            pd.DataFrame(aggregated),
+            left_on=key_columns,
+            right_index=True,
+            how="left",
+        )
+    return df.reset_index(drop=True)
 
 
 def finalise_forecast_features(

@@ -140,6 +140,17 @@ def test_reduce_diagnostic_before_joining(diagnostic_dataframe):
     assert not {"wind_speed", "realization"}.intersection(result.columns)
 
 
+def test_non_target_diagnostic_is_not_transformed(diagnostic_dataframe):
+    """Member count thresholds are only transformed for the transformed target."""
+    features = QRFFeatures.from_dict({"wind_speed": ["mean", "members_above_3"]})
+    result = prepare_diagnostic_features(
+        diagnostic_dataframe, "wind_speed", features, "air_temperature", "log", 1
+    )
+    assert result["wmo_id"].tolist() == ["00002", "00001"]
+    np.testing.assert_allclose(result["wind_speed_mean"], [4, 6])
+    np.testing.assert_allclose(result["wind_speed_members_above_3"], [1, 2])
+
+
 def test_reduce_deterministic_diagnostic(diagnostic_dataframe):
     """All-null representation columns are removed, without computing statistics."""
     df = diagnostic_dataframe.copy()
