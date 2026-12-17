@@ -14,35 +14,31 @@ run_cli = acc.run_cli(CLI)
 
 
 @pytest.mark.parametrize(
-    "transitions,kgo,suppression,scheme,suppression_stages",
+    "transitions,kgo,scheme,suppression_stages",
     [
         (
             "no_implied_transitions.json",
             "no_implied_transitions_kgo.nc",
-            False,
             "linear",
             None,
         ),
-        ("transitions.json", "kgo.nc", False, "linear", None),
-        ("transitions.json", "kgo_smoothstep.nc", False, "smoothstep", None),
+        ("transitions.json", "kgo.nc", "linear", None),
+        ("transitions.json", "kgo_smoothstep.nc", "smoothstep", None),
         (
             "transitions.json",
             "kgo_with_suppression.nc",
-            True,
             "linear",
             "weak_signal,convective,upper_tail",
         ),
-        ("transitions.json", "kgo_with_suppression.nc", True, "linear", None),
+        ("transitions.json", "kgo_with_suppression.nc", "linear", "all"),
     ],
 )
-def test_spatial_morphing(
-    tmp_path, transitions, kgo, suppression, scheme, suppression_stages
-):
+def test_spatial_morphing(tmp_path, transitions, kgo, scheme, suppression_stages):
     """Test using spatial morphing between two forecast sources with a cluster cube
     and a transitions file. This tests the situation where 1) there is no
     transition between the two sources so one of the input sources is returned,
     2) there is a transition between the two sources, and 3) there is a transition
-    with suppression using either explicit or default stages. When using a linear
+    with suppression using either named stages or all. When using a linear
     morphing method, the quantile mapping has no effect, although it does have an
     effect when using the Google FILM morphing method. The Google FILM
     morphing method is not tested here as it requires a model file to be provided,
@@ -71,11 +67,9 @@ def test_spatial_morphing(
     if scheme:
         args.extend(["--transition-weights-scheme", scheme])
 
-    if suppression:
-        args.extend(["--apply-suppression"])
-        args.extend(["--suppression-config", kgo_dir / "suppression_config.json"])
     if suppression_stages is not None:
         args.extend(["--suppression-stages", suppression_stages])
+        args.extend(["--suppression-config", kgo_dir / "suppression_config.json"])
 
     run_cli(args)
     acc.compare(output_path, kgo_path)

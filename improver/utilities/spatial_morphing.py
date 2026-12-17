@@ -312,9 +312,8 @@ class SpatialMorphing(BasePlugin):
         model_loader: Any = None,
         transition_weights_scheme: str = "linear",
         morphing_method: str = "google_film",
-        apply_suppression: bool = False,
         suppression_config: dict[str, Any] | None = None,
-        suppression_stages: list[str] | tuple[str, ...] | None = ("all",),
+        suppression_stages: list[str] | tuple[str, ...] | None = None,
     ) -> None:
         """Initialise the SpatialMorphing plugin.
 
@@ -347,15 +346,11 @@ class SpatialMorphing(BasePlugin):
                 Supported values are "linear" and "smoothstep".
             morphing_method: Spatial morphing backend to use for transitions.
                 Supported values are "google_film" (default) and "linear".
-            apply_suppression: Defaults to False (no suppression). If True, apply
-                the local suppression workflow to the morphed result during a
-                transition.
             suppression_config: Optional dictionary of tuning parameters for the
                 local suppression workflow.
-            suppression_stages: Optional list of suppression stages to apply. Supported
+            suppression_stages: Stages to apply during a transition. Supported
                 values are "weak_signal", "convective", "upper_tail", and "all".
-                Defaults to "all". When suppression is enabled, None also runs
-                all stages.
+                Defaults to None (no suppression). Specify "all" to run every stage.
 
         Returns:
             None.
@@ -363,7 +358,7 @@ class SpatialMorphing(BasePlugin):
         Raises:
             ValueError: If transition_weights_scheme is not recognised.
             ValueError: If morphing_method is not recognised.
-            ValueError: If suppression is enabled with an explicitly empty stage list.
+            ValueError: If the stage list contains no names or an unsupported name.
         """
         self.forecast_period = forecast_period
         self.cluster_number = cluster_number
@@ -384,10 +379,7 @@ class SpatialMorphing(BasePlugin):
         self.model_loader = model_loader
         self.transition_weights_scheme = transition_weights_scheme
         self.morphing_method = morphing_method
-        self.apply_suppression = apply_suppression
         self.suppression_config = suppression_config
-        if apply_suppression and suppression_stages is None:
-            suppression_stages = ("all",)
         self.suppression_stages = suppression_stages
         # Keep suppression as a dedicated plugin so morphing orchestration and
         # suppression algorithms evolve independently.
@@ -395,10 +387,13 @@ class SpatialMorphing(BasePlugin):
             suppression_config=self.suppression_config,
             suppression_stages=self.suppression_stages,
         )
-        if apply_suppression and not self._suppression_plugin.suppression_stages:
+        if (
+            suppression_stages is not None
+            and not self._suppression_plugin.suppression_stages
+        ):
             raise ValueError(
-                "When suppression is enabled, suppression_stages must contain at "
-                "least one stage name. Omit it to run all stages."
+                "suppression_stages must contain at least one stage name. "
+                "Use 'all' to run all stages or omit it to leave suppression off."
             )
         self.expected_forecast_contributors: list[dict[str, Any]] = []
         self.actual_forecast_contributors: list[dict[str, Any]] = []
@@ -1699,7 +1694,11 @@ class SpatialMorphing(BasePlugin):
                 ),
             ]
 
-        if self.apply_suppression and weight is not None and 0.0 < weight < 1.0:
+        if (
+            self._suppression_plugin.suppression_stages
+            and weight is not None
+            and 0.0 < weight < 1.0
+        ):
             result_cube = self._suppression_plugin.process(
                 result_cube,
                 cube_a,

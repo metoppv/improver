@@ -27,9 +27,8 @@ def process(
     clip_to_physical_bounds: bool = False,
     transition_weights_scheme: str = "linear",
     morphing_method: str = "google_film",
-    apply_suppression: bool = False,
     suppression_config: cli.inputjson = None,
-    suppression_stages: cli.comma_separated_list = ("all",),
+    suppression_stages: cli.comma_separated_list = None,
 ):
     """Apply spatial morphing between forecast sources at a fixed validity time.
 
@@ -80,13 +79,6 @@ def process(
         morphing_method (str):
             Spatial morphing backend to use for transitions. Supported values are
             "google_film" (default) and "linear".
-        apply_suppression (bool):
-            If True, apply the local suppression workflow to the morphed result
-            during a transition. All stages run unless suppression_stages is set.
-            This workflow is intended for precipitation-like fields only, because
-            it uses wet-occurrence, local-concentration, and upper-tail intensity
-            diagnostics that are meaningful for precipitation and not for general
-            scalar meteorological variables.
         suppression_config (dict or None):
             Optional JSON dictionary containing tuning values for the local
             suppression stages applied to the morphed field, including the wet
@@ -97,10 +89,11 @@ def process(
             {"occurrence_threshold": 0.5, "maximum_suppression": 0.6,
             "sigmoid_clip_limit": 20.0}
         suppression_stages (list or None):
-            Optional comma-separated list of stages to run when suppression is
-            enabled. Supported values are weak_signal, convective, upper_tail, and
-            all. If omitted, all stages run. When suppression is enabled, a list
-            with no stage names (for example, "" or ",") is invalid.
+            Comma-separated list of suppression stages to apply during a transition.
+            Supported values are weak_signal, convective, upper_tail, and all.
+            Omit this option to leave suppression off, or specify all to run every
+            stage. A list with no stage names (for example, "" or ",") is invalid.
+            This workflow is intended for precipitation-like fields only.
 
     Returns:
         Cube:
@@ -125,7 +118,6 @@ def process(
         clip_to_physical_bounds=clip_to_physical_bounds,
         transition_weights_scheme=transition_weights_scheme,
         morphing_method=morphing_method,
-        apply_suppression=apply_suppression,
         suppression_config=suppression_config,
         suppression_stages=suppression_stages,
     )
