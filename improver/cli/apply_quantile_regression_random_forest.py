@@ -53,9 +53,9 @@ def process(
             "distance_to_water": ["static"],
             }
         target_cf_name (str):
-            A string containing the CF name of the forecast to be
-            calibrated e.g. air_temperature. This will be used to separate it from
-            the rest of the feature cubes, if present.
+            A string containing the CF name of the forecast to be calibrated e.g.
+            air_temperature. This will be used to separate it from the rest of the
+            feature cubes, if present.
         unique_site_id_keys (str):
             The names of the coordinates that uniquely identify each site,
             e.g. "wmo_id" or "latitude,longitude".

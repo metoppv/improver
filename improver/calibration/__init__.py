@@ -8,8 +8,9 @@ and coefficient inputs.
 
 import glob
 from collections import OrderedDict
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 
 import iris
 import joblib
@@ -25,47 +26,97 @@ from improver.utilities.cube_manipulation import MergeCubes
 from improver.utilities.flatten import flatten
 from improver.utilities.load import load_cubelist
 
+if TYPE_CHECKING:
+    import pyarrow as pa
+
 iris.FUTURE.pandas_ndim = True
 
 
-class CalibrationSchemas:
-    def __init__(self):
-        """Define the pyarrow schemas for forecast and truth parquet files."""
-        import pyarrow as pa
+def forecast_schema(parquet_paths: Iterable[str | Path]) -> "pa.Schema":
+    """Build a forecast schema matching the representation in parquet files.
 
-        self.FORECAST_SCHEMA = pa.schema(
-            [
-                ("percentile", pa.float64()),
-                ("forecast", pa.float32()),
-                ("altitude", pa.float32()),
-                ("blend_time", pa.timestamp("s", "utc")),
-                ("forecast_period", pa.duration("s")),
-                ("forecast_reference_time", pa.timestamp("s", "utc")),
-                ("latitude", pa.float32()),
-                ("longitude", pa.float32()),
-                ("time", pa.timestamp("s", "utc")),
-                ("wmo_id", pa.string()),
-                ("station_id", pa.string()),
-                ("cf_name", pa.string()),
-                ("units", pa.string()),
-                ("experiment", pa.string()),
-                ("period", pa.duration("s")),
-                ("height", pa.float32()),
-                ("diagnostic", pa.string()),
-            ]
+    The representation is determined by the first file containing either the
+    ``percentile`` or ``realization`` field, regardless of whether the field
+    contains non-null values. If both are present in that file, ``percentile``
+    is preferred.
+
+    Args:
+        parquet_paths: Paths to the forecast parquet files to inspect.
+
+    Returns:
+        A PyArrow schema with either a percentile or realization field.
+
+    Raises:
+        ValueError: If no parquet paths are supplied or no file contains either
+            representation field.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    paths = list(parquet_paths)
+    if not paths:
+        raise ValueError("Cannot determine forecast schema without parquet files.")
+
+    representation = None
+    for path in paths:
+        schema_names = pq.ParquetFile(path).schema_arrow.names
+        # Stop once a file identifies the representation: inspecting every
+        # Parquet footer is very slow for these large datasets.
+        if "percentile" in schema_names:
+            representation = "percentile"
+            break
+        if "realization" in schema_names:
+            representation = "realization"
+            break
+
+    if representation is None:
+        raise ValueError(
+            "Forecast parquet files contain neither 'percentile' nor "
+            "'realization' fields."
         )
-        self.TRUTH_SCHEMA = pa.schema(
-            [
-                ("diagnostic", pa.string()),
-                ("latitude", pa.float32()),
-                ("longitude", pa.float32()),
-                ("altitude", pa.float32()),
-                ("time", pa.timestamp("s", "utc")),
-                ("wmo_id", pa.string()),
-                ("station_id", pa.string()),
-                ("ob_value", pa.float32()),
-            ]
-        )
+
+    representation_type = pa.float64() if representation == "percentile" else pa.int64()
+    fields = [(representation, representation_type)]
+
+    fields.extend(
+        [
+            ("forecast", pa.float32()),
+            ("altitude", pa.float32()),
+            ("blend_time", pa.timestamp("s", "utc")),
+            ("forecast_period", pa.duration("s")),
+            ("forecast_reference_time", pa.timestamp("s", "utc")),
+            ("latitude", pa.float32()),
+            ("longitude", pa.float32()),
+            ("time", pa.timestamp("s", "utc")),
+            ("wmo_id", pa.string()),
+            ("station_id", pa.string()),
+            ("cf_name", pa.string()),
+            ("units", pa.string()),
+            ("experiment", pa.string()),
+            ("period", pa.duration("s")),
+            ("height", pa.float32()),
+            ("diagnostic", pa.string()),
+        ]
+    )
+    return pa.schema(fields)
+
+
+def truth_schema() -> "pa.Schema":
+    """Return the PyArrow schema used to read truth parquet files."""
+    import pyarrow as pa
+
+    return pa.schema(
+        [
+            ("diagnostic", pa.string()),
+            ("latitude", pa.float32()),
+            ("longitude", pa.float32()),
+            ("altitude", pa.float32()),
+            ("time", pa.timestamp("s", "utc")),
+            ("wmo_id", pa.string()),
+            ("station_id", pa.string()),
+            ("ob_value", pa.float32()),
+        ]
+    )
 
 
 def treelite_packages_available():
@@ -655,9 +706,10 @@ def add_static_feature_from_cube_to_df(
 def add_feature_from_df_to_df(
     forecast_df: pd.DataFrame,
     feature_df: pd.DataFrame,
-    feature_name: str,
+    feature_names: str | list[str],
     possible_merge_columns: list[str],
     float_decimals: int = 4,
+    validate: Optional[str] = None,
 ):
     """Add a feature to the forecast DataFrame from a second DataFrame based on the
     feature configuration. Columns within possible_merge_columns that are float are
@@ -667,16 +719,19 @@ def add_feature_from_df_to_df(
     Args:
         forecast_df: DataFrame containing the forecast data.
         feature_df: DataFrame containing the feature data.
-        feature_name: Name of the feature to be added.
+        feature_names: Name or names of the features to be added in a single join.
         possible_merge_columns: List of column names that can be used to merge
             the feature DataFrame to the forecast DataFrame.
         float_decimals: Number of decimal places to round float columns to
             before merging. Default is 4, which corresponds to rounding to
             0.0001.
+        validate: Optional pandas merge cardinality check, e.g. "one_to_one".
     Returns:
         DataFrame with additional feature added.
     """
     merge_columns = [col for col in possible_merge_columns if col in feature_df.columns]
+    if isinstance(feature_names, str):
+        feature_names = [feature_names]
 
     # Select the required DataFrame subset using the merge_columns and dtypes.
     # Columns with any NaNs can not be converted to integers, and therefore are left
@@ -696,9 +751,10 @@ def add_feature_from_df_to_df(
     forecast_df[float_cols] = np.round(forecast_df[float_cols] * multiplier).astype(int)
 
     forecast_df = forecast_df.merge(
-        feature_df[merge_columns + [feature_name]],
+        feature_df[merge_columns + feature_names],
         on=merge_columns,
         how="left",
+        validate=validate,
     )
     # Revert float columns to original dtypes and scale back to original values.
     for col, dtype in zip(float_cols, original_dtypes):

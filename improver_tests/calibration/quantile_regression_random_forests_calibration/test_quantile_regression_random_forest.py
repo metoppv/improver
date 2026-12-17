@@ -6,6 +6,8 @@
 
 import itertools
 from datetime import datetime as dt
+from importlib.metadata import version
+from unittest.mock import Mock
 
 import iris
 import joblib
@@ -14,22 +16,38 @@ import pandas as pd
 import pytest
 from iris.cube import Cube
 from iris.pandas import as_data_frame
-from pandas.testing import assert_frame_equal
+from packaging.version import Version
 
+from improver.calibration.load_and_apply_quantile_regression_random_forest import (
+    PrepareAndApplyQRF,
+)
+from improver.calibration.load_and_train_quantile_regression_random_forest import (
+    LoadForTrainQRF,
+    PrepareAndTrainQRF,
+)
 from improver.calibration.quantile_regression_random_forest import (
     ApplyQuantileRegressionRandomForests,
+    EnsembleDiagnostic,
+    Percentile,
+    QRFFeatures,
+    SimpleAggregation,
     TrainQuantileRegressionRandomForests,
     _check_valid_transformation,
     apply_transformation,
-    prep_feature,
-    prep_features_from_config,
+    finalise_forecast_features,
+    normalise_diagnostic_dataframe,
+    prepare_diagnostic_features,
     quantile_forest_package_available,
-    sanitise_forecast_dataframe,
+    reverse_transformation,
 )
 from improver.metadata.constants.time_types import DT_FORMAT
 from improver.synthetic_data.set_up_test_cubes import set_up_spot_variable_cube
+from improver_tests.calibration.quantile_regression_random_forests_calibration.helper_functions import (
+    reduce_member_frame,
+)
 
 pytest.importorskip("quantile_forest")
+quantile_forest_version = version("quantile-forest")
 
 ALTITUDE = [10.0, 20.0]
 LATITUDE = [50.1, 60.9]
@@ -37,6 +55,277 @@ LONGITUDE = [0.1, 10.9]
 WMO_ID = ["00001", "00002"]
 
 iris.FUTURE.pandas_ndim = True
+
+
+@pytest.fixture
+def diagnostic_dataframe():
+    """Two forecast cases with two members each, in input rather than key order."""
+    return pd.DataFrame(
+        {
+            "forecast_reference_time": pd.Timestamp("2017-01-01"),
+            "forecast_period": 3600,
+            "wmo_id": ["00002", "00002", "00001", "00001"],
+            "realization": [0, 1, 0, 1],
+            "time": pd.Timestamp("2017-01-01T01:00"),
+            "wind_speed": np.array([2, 6, 4, 8], dtype=np.float32),
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "column", ["forecast_reference_time", "forecast_period", "wmo_id"]
+)
+@pytest.mark.parametrize("invalid", ["missing", "null", "nan"])
+def test_diagnostic_invalid_forecast_keys(diagnostic_dataframe, column, invalid):
+    """Missing and partially null keys fail before grouping can discard rows."""
+    if invalid == "missing":
+        df = diagnostic_dataframe.drop(columns=column)
+        message = "missing forecast key columns"
+    else:
+        df = diagnostic_dataframe.astype({column: object})
+        df.loc[1, column] = None if invalid == "null" else np.nan
+        message = "null forecast keys"
+    with pytest.raises(
+        ValueError, match=f"Diagnostic 'wind_speed'.*{message}.*{column}"
+    ):
+        normalise_diagnostic_dataframe(df, "wind_speed")
+
+
+@pytest.mark.parametrize("representation", ["percentile", "realization", None])
+def test_diagnostic_duplicates_keep_first(diagnostic_dataframe, representation):
+    """Conflicting duplicates keep their first input row, with one warning."""
+    df = diagnostic_dataframe
+    if representation == "percentile":
+        df = df.rename(columns={"realization": "percentile"})
+    elif representation is None:
+        df["realization"] = np.nan
+    extra = df.iloc[[0]].copy()
+    extra["wind_speed"] = 100
+    df = pd.concat([df, extra, extra], ignore_index=True)
+    expected_count = 4 if representation is None else 2
+    with pytest.warns(
+        UserWarning, match=rf"wind_speed.*count: {expected_count}\b"
+    ) as warnings:
+        result = normalise_diagnostic_dataframe(df, "wind_speed")
+    assert len(warnings) == 1
+    expected = [2, 4] if representation is None else [2, 6, 4, 8]
+    np.testing.assert_array_equal(result["wind_speed"], expected)
+    if representation is None:
+        assert "realization" not in result.columns
+
+
+def test_diagnostic_partial_null_representation(diagnostic_dataframe):
+    diagnostic_dataframe.loc[1, "realization"] = np.nan
+    with pytest.raises(ValueError, match="partially null representation"):
+        normalise_diagnostic_dataframe(diagnostic_dataframe, "wind_speed")
+
+
+def test_reduce_diagnostic_before_joining(diagnostic_dataframe):
+    """Duplicate members must not change means, sample stds or member counts."""
+    features = QRFFeatures.from_dict(
+        {"wind_speed": ["mean", "std", "members_above_3", "percentile_50"]}
+    )
+    duplicate = diagnostic_dataframe.iloc[[0]].copy()
+    duplicate["wind_speed"] = 100
+    with pytest.warns(UserWarning, match=r"count: 1\b"):
+        result = prepare_diagnostic_features(
+            pd.concat([diagnostic_dataframe, duplicate], ignore_index=True),
+            "wind_speed",
+            features,
+            "wind_speed",
+        )
+    assert result["wmo_id"].tolist() == ["00002", "00001"]
+    np.testing.assert_allclose(
+        result[features.all_feature_column_names],
+        [[4, np.sqrt(8), 1, 4], [6, np.sqrt(8), 2, 6]],
+    )
+    assert not {"wind_speed", "realization"}.intersection(result.columns)
+
+
+def test_non_target_diagnostic_is_not_transformed(diagnostic_dataframe):
+    """Member count thresholds are only transformed for the transformed target."""
+    features = QRFFeatures.from_dict({"wind_speed": ["mean", "members_above_3"]})
+    result = prepare_diagnostic_features(
+        diagnostic_dataframe, "wind_speed", features, "air_temperature", "log", 1
+    )
+    assert result["wmo_id"].tolist() == ["00002", "00001"]
+    np.testing.assert_allclose(result["wind_speed_mean"], [4, 6])
+    np.testing.assert_allclose(result["wind_speed_members_above_3"], [1, 2])
+
+
+def test_reduce_deterministic_diagnostic(diagnostic_dataframe):
+    """All-null representation columns are removed, without computing statistics."""
+    df = diagnostic_dataframe.copy()
+    df["realization"] = np.nan
+    features = QRFFeatures.from_dict({"wind_speed": ["static"]})
+    with pytest.warns(UserWarning, match=r"count: 2\b"):
+        result = prepare_diagnostic_features(df, "wind_speed", features, "other")
+    assert result["wind_speed"].tolist() == [2, 4]
+    assert "realization" not in result.columns
+
+
+@pytest.mark.parametrize("transformation", [None, "log", "sqrt"])
+@pytest.mark.parametrize(
+    "configured_features",
+    [["mean", "std", "members_above_3", "hour_of_day"], ["static", "hour_of_day"]],
+)
+def test_prepared_features_training_apply_parity(
+    diagnostic_dataframe, transformation, configured_features
+):
+    """Training and application use the same reduced features, and the training
+    target is transformed once."""
+    features = QRFFeatures.from_dict({"wind_speed": configured_features})
+    df = diagnostic_dataframe
+    reduced = prepare_diagnostic_features(
+        df, "wind_speed", features, "wind_speed", transformation, 1
+    )
+    truth = df.drop_duplicates("wmo_id")[["wmo_id", "time"]].copy()
+    truth["ob_value"] = [5.0, 7.0]
+    trainer = TrainQuantileRegressionRandomForests(
+        "wind_speed",
+        features,
+        1,
+        transformation=transformation,
+        pre_transform_addition=1,
+    )
+    trainer.fit_qrf = Mock()
+    trainer(reduced.copy(), truth)
+    training_features, training_targets = trainer.fit_qrf.call_args.args
+    np.testing.assert_allclose(
+        training_targets, apply_transformation(np.array([5.0, 7.0]), transformation, 1)
+    )
+
+    model = Mock()
+    model.predict.return_value = np.ones((2, 1))
+    ApplyQuantileRegressionRandomForests(
+        "wind_speed",
+        features,
+        [0.5],
+        transformation=transformation,
+        pre_transform_addition=1,
+    )(model, reduced)
+    np.testing.assert_allclose(model.predict.call_args.args[0], training_features)
+
+
+@pytest.mark.parametrize(
+    "plugin_class, argument_name, kwargs",
+    [
+        (
+            LoadForTrainQRF,
+            "feature_config",
+            {
+                "parquet_diagnostic_names": ["temperature"],
+                "cf_names": ["air_temperature"],
+                "forecast_periods": "6",
+                "cycletime": "20170101T0000Z",
+                "training_length": 1,
+                "experiments": ["test"],
+            },
+        ),
+        (PrepareAndTrainQRF, "feature_config", {"target_cf_name": "air_temperature"}),
+        (
+            TrainQuantileRegressionRandomForests,
+            "features",
+            {"target_name": "air_temperature", "n_estimators": 1},
+        ),
+        (PrepareAndApplyQRF, "feature_config", {"target_cf_name": "air_temperature"}),
+        (
+            ApplyQuantileRegressionRandomForests,
+            "features",
+            {"target_name": "air_temperature", "quantiles": [0.5]},
+        ),
+    ],
+)
+def test_plugin_stores_features(plugin_class, argument_name, kwargs):
+    """Test that the CLI facing plugins parse the configuration dictionary, and
+    that the plugins they call are given QRFFeatures."""
+    config = {
+        "air_temperature": ["mean", "percentile_90", "latitude", "hour_of_day"],
+        "distance_to_water": ["static"],
+    }
+    features = QRFFeatures.from_dict(config)
+    value = config if argument_name == "feature_config" else features
+    plugin = plugin_class(**{argument_name: value}, **kwargs)
+    assert plugin.features == features
+    assert not hasattr(plugin, "feature_config")
+
+
+def test_diagnostic_names_excludes_time_location_only_variables():
+    features = QRFFeatures.from_dict(
+        {
+            "air_temperature": ["mean", "static"],
+            "distance_to_water": ["static"],
+            "unused_diagnostic": ["latitude", "hour_of_day"],
+        }
+    )
+    assert features.diagnostic_names == ("air_temperature", "distance_to_water")
+
+
+def test_legacy_static_populates_both_unaggregated_categories():
+    features = QRFFeatures.from_dict(
+        {
+            "wind_from_direction": ["static"],
+            "air_temperature": ["mean"],
+            "distance_to_water": ["static"],
+        }
+    )
+    assert features.ancillaries == (
+        "wind_from_direction",
+        "distance_to_water",
+    )
+    assert features.deterministic_diagnostics == features.ancillaries
+    assert features.ensemble_diagnostics == (
+        EnsembleDiagnostic("air_temperature", (SimpleAggregation.MEAN,)),
+    )
+    assert features.all_feature_column_names == [
+        "wind_from_direction",
+        "air_temperature_mean",
+        "distance_to_water",
+    ]
+
+
+def test_distinct_ancillary_and_deterministic_features():
+    features = QRFFeatures(
+        ancillaries=("distance_to_water",),
+        deterministic_diagnostics=("wind_from_direction",),
+        ensemble_diagnostics=(
+            EnsembleDiagnostic("air_temperature", (SimpleAggregation.MEAN,)),
+        ),
+    )
+    df = pd.DataFrame(
+        {
+            "forecast_reference_time": pd.Timestamp("2017-01-01"),
+            "forecast_period": 3600,
+            "wmo_id": ["00001", "00001"],
+            "realization": [0, 1],
+            "air_temperature": [280.0, 282.0],
+            "wind_from_direction": [90.0, 90.0],
+            "distance_to_water": [2.0, 2.0],
+        }
+    )
+    result = finalise_forecast_features(
+        reduce_member_frame(df, features, "air_temperature"), features
+    )
+    columns = features.all_feature_column_names
+    assert columns == [
+        "air_temperature_mean",
+        "distance_to_water",
+        "wind_from_direction",
+    ]
+    np.testing.assert_array_equal(result[columns].values, [[281.0, 2.0, 90.0]])
+    assert "air_temperature" not in result.columns
+    assert "realization" not in result.columns
+
+
+@pytest.mark.parametrize("value", [-1, 101, np.nan, -np.inf, np.inf])
+def test_percentile_invalid(value):
+    with pytest.raises(ValueError, match="Percentile must be between 0 and 100"):
+        Percentile(value)
+
+
+@pytest.mark.parametrize("value", [0, 50.5, 100])
+def test_percentile_valid(value):
+    Percentile(value)
 
 
 def _create_forecasts(
@@ -155,6 +444,31 @@ def _create_ancil_file(return_cube: bool = False) -> Cube | pd.DataFrame:
     ).reset_index()
 
 
+def _prep_feature(df, variable_name, feature_name):
+    """Reduce the members to one row per forecast key and compute a single feature."""
+    features = QRFFeatures.from_dict({variable_name: [feature_name]})
+    return finalise_forecast_features(
+        reduce_member_frame(df, features, variable_name), features
+    )
+
+
+def _feature_column(variable_name, feature_name):
+    """Name of the column that holds the feature of a variable."""
+    if feature_name == "static":
+        return "distance_to_water"
+    if feature_name in ["mean", "std", "min", "max"] or feature_name.startswith(
+        ("percentile_", "members_")
+    ):
+        return f"{variable_name}_{feature_name}"
+    return feature_name
+
+
+def _per_forecast_key(expected):
+    """The expected values are written for every one of the three members of each
+    forecast at two sites, so reduce them to one value for each site and forecast."""
+    return np.asarray(expected).reshape(-1, 6)[:, :2].ravel()
+
+
 def _run_train_qrf(
     feature_config,
     n_estimators,
@@ -214,9 +528,18 @@ def _run_train_qrf(
             forecast_df["wind_speed_at_10m"] + 10, dtype=np.float32
         )
 
+    features = QRFFeatures.from_dict(feature_config)
+    forecast_df = reduce_member_frame(
+        forecast_df,
+        features,
+        "wind_speed_at_10m",
+        transformation,
+        pre_transform_addition,
+        site_id,
+    )
     plugin = TrainQuantileRegressionRandomForests(
         target_name="wind_speed_at_10m",
-        feature_config=feature_config,
+        features=features,
         n_estimators=n_estimators,
         max_depth=max_depth,
         random_state=random_state,
@@ -277,15 +600,13 @@ def test_quantile_forest_package_available():
         ("hour_of_day", np.repeat(12, 6).astype(np.int32), np.int32),
         ("hour_of_day_sin", np.repeat(0, 6).astype(np.float32), np.float32),
         ("hour_of_day_cos", np.repeat(-1, 6).astype(np.float32), np.float32),
-        ("forecast_period", np.repeat(43200, 6).astype(np.int32), np.int32),
-        ("day_of_training_period", np.repeat(0, 6).astype(np.int32), np.int32),
         ("static", np.tile([2, 3], 3).astype(np.float32), np.float32),
     ],
 )
 def test_prep_feature_single_time(
     representation, feature_name, expected, expected_dtype
 ):
-    """Test the prep_feature function for a single time."""
+    """Test computing a feature for a single time."""
     variable_name = "wind_speed_at_10m"
 
     forecast_reference_time = "20170101T0000Z"
@@ -304,36 +625,11 @@ def test_prep_feature_single_time(
     else:
         forecast_df = forecast_df.copy()
 
-    result = prep_feature(forecast_df, variable_name, feature_name)
+    result = _prep_feature(forecast_df, variable_name, feature_name)
 
-    if feature_name in [
-        "mean",
-        "std",
-        "min",
-        "max",
-        "percentile_50",
-        "members_below_5",
-        "members_above_5",
-    ]:
-        assert result.shape == (6, 13)
-        variable_name_modified = f"{variable_name}_{feature_name}"
-    elif feature_name in [
-        "day_of_year",
-        "day_of_year_sin",
-        "day_of_year_cos",
-        "hour_of_day",
-        "hour_of_day_sin",
-        "hour_of_day_cos",
-    ]:
-        assert result.shape == (6, 13)
-        variable_name_modified = feature_name
-    elif feature_name in ["static"]:
-        assert result.shape == (6, 13)
-        variable_name_modified = "distance_to_water"
-    else:
-        assert result.shape == (6, 12)
-        variable_name_modified = feature_name
-
+    variable_name_modified = _feature_column(variable_name, feature_name)
+    expected = _per_forecast_key(expected)
+    assert len(result) == len(expected)
     assert result[variable_name_modified].dtype == expected_dtype
     np.testing.assert_allclose(result[variable_name_modified], expected, atol=1e-6)
 
@@ -359,7 +655,7 @@ def test_prep_feature_invalid_percentiles(scenario):
     with pytest.raises(
         ValueError, match="Forecast percentiles must be equally spaced."
     ):
-        prep_feature(forecast_df, variable_name, "mean")
+        _prep_feature(forecast_df, variable_name, "mean")
 
 
 def test_prep_feature_nan_exception():
@@ -375,7 +671,7 @@ def test_prep_feature_nan_exception():
     forecast_df = _add_day_of_training_period(forecast_df)
 
     with pytest.raises(ValueError, match="All computed values for feature"):
-        prep_feature(forecast_df, variable_name, "mean")
+        _prep_feature(forecast_df, variable_name, "mean")
 
 
 @pytest.mark.parametrize(
@@ -417,17 +713,11 @@ def test_prep_feature_nan_exception():
             np.tile(np.repeat([0, -1], 6), 3).astype(np.float32),
             np.float32,
         ),
-        (
-            "forecast_period",
-            np.tile(np.repeat([21600, 43200], 6), 3).astype(np.int32),
-            np.int32,
-        ),
-        ("day_of_training_period", np.repeat([0, 1, 2], 12).astype(np.int32), np.int32),
         ("static", np.tile([2, 3], 18).astype(np.float32), np.float32),
     ],
 )
 def test_prep_feature_more_times(feature_name, expected, expected_dtype):
-    """Test the prep_feature function for multiple times."""
+    """Test computing a feature for multiple times."""
     forecast_reference_times = [
         "20170101T0000Z",
         "20170101T0000Z",
@@ -466,83 +756,13 @@ def test_prep_feature_more_times(feature_name, expected, expected_dtype):
     else:
         forecast_df = forecast_df.copy()
 
-    result = prep_feature(forecast_df, variable_name, feature_name)
+    result = _prep_feature(forecast_df, variable_name, feature_name)
 
-    if feature_name in [
-        "mean",
-        "std",
-        "min",
-        "max",
-        "percentile_50",
-        "members_below_5",
-        "members_above_5",
-    ]:
-        assert result.shape == (36, 13)
-        variable_name_modified = f"{variable_name}_{feature_name}"
-    elif feature_name in [
-        "day_of_year",
-        "day_of_year_sin",
-        "day_of_year_cos",
-        "hour_of_day",
-        "hour_of_day_sin",
-        "hour_of_day_cos",
-    ]:
-        assert result.shape == (36, 13)
-        variable_name_modified = feature_name
-    elif feature_name in ["static"]:
-        assert result.shape == (36, 13)
-        variable_name_modified = "distance_to_water"
-    else:
-        assert result.shape == (36, 12)
-        variable_name_modified = feature_name
-
+    variable_name_modified = _feature_column(variable_name, feature_name)
+    expected = _per_forecast_key(expected)
+    assert len(result) == len(expected)
     assert result[variable_name_modified].dtype == expected_dtype
     np.testing.assert_allclose(result[variable_name_modified], expected, atol=1e-6)
-
-
-@pytest.mark.parametrize(
-    "feature_config",
-    [
-        {"wind_speed_at_10m": ["mean", "std", "latitude", "longitude"]},
-        {"wind_speed_at_10m": ["latitude", "longitude"]},
-        {
-            "wind_speed_at_10m": ["latitude", "longitude"],
-            "distance_to_water": ["static"],
-        },
-        {"wind_speed_at_10m": ["latitude", "longitude", "height"]},
-    ],
-)
-def test_sanitise_forecast_dataframe(feature_config):
-    """Test sanitise_forecast_dataframe function."""
-    data_dict = {
-        "wmo_id": np.tile(WMO_ID, 3),
-        "latitude": np.tile(LATITUDE, 3),
-        "longitude": np.tile(LONGITUDE, 3),
-        "altitude": np.tile(ALTITUDE, 3),
-        "wind_speed_at_10m_mean": np.repeat(5, 6),
-        "wind_speed_at_10m_std": np.repeat(1, 6),
-        "wind_speed_at_10m": np.tile([4, 6], 3),
-        "realization": np.tile([1, 2], 3),
-        "distance_to_water": np.tile([2.0, 3.0], 3),
-    }
-    df = pd.DataFrame(data_dict)
-
-    expected = df.copy()
-    if (
-        "mean" in feature_config["wind_speed_at_10m"]
-        or "std" in feature_config["wind_speed_at_10m"]
-    ):
-        expected.drop(
-            columns=[
-                "wind_speed_at_10m",
-            ],
-            inplace=True,
-        )
-    expected = expected[expected["realization"] == 1]
-    expected = expected.drop(columns=["realization"])
-
-    result = sanitise_forecast_dataframe(df, feature_config)
-    assert_frame_equal(result, expected)
 
 
 @pytest.mark.parametrize(
@@ -558,8 +778,9 @@ def test_sanitise_forecast_dataframe(feature_config):
         {"wind_speed_at_10m": ["mean", "std"], "surface_temperature": ["mean"]},
     ],
 )
-def test_prep_features_from_config(feature_config):
-    """Test the prep_features_from_config function."""
+def test_finalise_forecast_features(feature_config):
+    """Test the feature columns after reducing members and finalising features, and
+    the errors for unsupported features and for features that are not present."""
     data_dict = {
         "wmo_id": np.tile(WMO_ID, 3),
         "latitude": np.tile(LATITUDE, 3),
@@ -575,33 +796,34 @@ def test_prep_features_from_config(feature_config):
     df = pd.DataFrame(data_dict)
 
     expected = list(itertools.chain.from_iterable(feature_config.values()))
-    if "mean" in expected:
-        expected = ["wind_speed_at_10m_mean" if e == "mean" else e for e in expected]
-    if "std" in expected:
-        expected = ["wind_speed_at_10m_std" if e == "std" else e for e in expected]
-    if "static" in expected:
-        expected = ["distance_to_water" if e == "static" else e for e in expected]
+    expected = [
+        {
+            "mean": "wind_speed_at_10m_mean",
+            "std": "wind_speed_at_10m_std",
+            "static": "distance_to_water",
+        }.get(name, name)
+        for name in expected
+    ]
 
     if "height" in expected:
-        with pytest.raises(
-            ValueError,
-            match=(
-                "Feature 'height' for variable 'wind_speed_at_10m' is not supported."
-            ),
-        ):
-            prep_features_from_config(df, feature_config)
+        with pytest.raises(ValueError, match="Unsupported aggregation 'height'."):
+            QRFFeatures.from_dict(feature_config)
     elif "surface_temperature" in feature_config.keys():
+        features = QRFFeatures.from_dict(feature_config)
         with pytest.raises(
-            ValueError,
-            match=(
-                "Feature 'surface_temperature' is not present "
-                "in the forecast DataFrame."
-            ),
+            ValueError, match="Features are not present in the forecast DataFrame"
         ):
-            prep_features_from_config(df, feature_config)
+            finalise_forecast_features(
+                reduce_member_frame(df, features, "wind_speed_at_10m"), features
+            )
     else:
-        _, result_names = prep_features_from_config(df, feature_config)
-        assert result_names == expected
+        features = QRFFeatures.from_dict(feature_config)
+        result = finalise_forecast_features(
+            reduce_member_frame(df, features, "wind_speed_at_10m"), features
+        )
+        assert features.all_feature_column_names == expected
+        assert set(expected) <= set(result.columns)
+        assert len(result) == 2
 
 
 @pytest.mark.parametrize(
@@ -638,6 +860,15 @@ def test_apply_transformation(transformation, pre_transform_addition=10):
 
     result = apply_transformation(data, transformation, pre_transform_addition)
     np.testing.assert_allclose(result, expected, atol=1e-6)
+
+
+@pytest.mark.parametrize("transformation", ["log", "log10", "sqrt", "cbrt", None])
+def test_reverse_transformation(transformation, pre_transform_addition=10):
+    """Test that reverse_transformation undoes apply_transformation."""
+    data = np.array([0, 1, 2, 30], dtype=np.float32)
+    transformed = apply_transformation(data, transformation, pre_transform_addition)
+    result = reverse_transformation(transformed, transformation, pre_transform_addition)
+    np.testing.assert_allclose(result, data, atol=1e-4)
 
 
 @pytest.mark.parametrize(
@@ -787,7 +1018,7 @@ def test_train_qrf_multiple_lead_times(
             [5],
             False,
             ["wmo_id"],
-            "Feature 'pressure_at_mean_sea_level' is not present",
+            "Features are not present in the forecast DataFrame",
         ),  # Multiple dynamic features
     ],
 )
@@ -919,6 +1150,14 @@ def test_apply_qrf(
     expected,
 ):
     """Test the ApplyQuantileRegressionRandomForests plugin."""
+    if (
+        Version(quantile_forest_version) >= Version("1.5.0")
+        and quantiles == [0.1, 0.5, 0.9]
+        and transformation is None
+    ):
+        # From 1.5.0, quantile-forest weights leaf samples by their bootstrap
+        # sample weights, which changes the predictions for this small forest.
+        expected = [[9.14, 9.3, 9.46], [6.35, 7.75, 9.15]]
     if len(quantiles) == 1:
         feature_config = {"wind_speed_at_10m": ["mean", "latitude", "longitude"]}
     else:
@@ -952,9 +1191,17 @@ def test_apply_qrf(
             ancil_df[["wmo_id", "distance_to_water"]], on=["wmo_id"], how="left"
         )
 
+    features = QRFFeatures.from_dict(feature_config)
+    forecast_df = reduce_member_frame(
+        forecast_df,
+        features,
+        "wind_speed_at_10m",
+        transformation,
+        pre_transform_addition,
+    )
     plugin = ApplyQuantileRegressionRandomForests(
         "wind_speed_at_10m",
-        feature_config,
+        features,
         quantiles,
         transformation,
         pre_transform_addition,
@@ -1020,9 +1267,17 @@ def test_apply_qrf_alternative_configs(
     forecast_df = _create_forecasts(frt, vt, data)
     forecast_df = _add_day_of_training_period(forecast_df)
 
+    features = QRFFeatures.from_dict(feature_config)
+    forecast_df = reduce_member_frame(
+        forecast_df,
+        features,
+        "wind_speed_at_10m",
+        transformation,
+        pre_transform_addition,
+    )
     plugin = ApplyQuantileRegressionRandomForests(
         "wind_speed_at_10m",
-        feature_config,
+        features,
         quantiles,
         transformation,
         pre_transform_addition,
@@ -1033,3 +1288,34 @@ def test_apply_qrf_alternative_configs(
     assert result.shape == (2,)
     assert result.dtype == np.float32
     np.testing.assert_almost_equal(result, expected, decimal=2)
+
+
+def test_feature_column_names_preserve_configured_order():
+    """Test that columns follow the configuration, not the feature type."""
+    features = QRFFeatures.from_dict(
+        {
+            "wind_speed_at_10m": ["mean", "latitude", "std"],
+            "distance_to_water": ["static"],
+            "air_temperature": ["hour_of_day", "max"],
+        }
+    )
+    assert features.all_feature_column_names == [
+        "wind_speed_at_10m_mean",
+        "latitude",
+        "wind_speed_at_10m_std",
+        "distance_to_water",
+        "hour_of_day",
+        "air_temperature_max",
+    ]
+    assert features.ensemble_feature_column_names == [
+        "wind_speed_at_10m_mean",
+        "wind_speed_at_10m_std",
+        "air_temperature_max",
+    ]
+    assert features.input_feature_column_names == [
+        "wind_speed_at_10m_mean",
+        "wind_speed_at_10m_std",
+        "air_temperature_max",
+        "latitude",
+        "distance_to_water",
+    ]

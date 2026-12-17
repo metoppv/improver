@@ -4,16 +4,27 @@
 # See LICENSE in the root of the repository for full licensing details.
 """Unit tests for the LoadForTrainQRF and PrepareAndTrain QRF plugins."""
 
+from unittest.mock import Mock
+
 import iris
 import numpy as np
 import pandas as pd
 import pytest
 
+from improver.calibration import get_training_period_cycles
 from improver.calibration.load_and_train_quantile_regression_random_forest import (
     LoadForTrainQRF,
     PrepareAndTrainQRF,
+    valid_observations,
+)
+from improver.calibration.quantile_regression_random_forest import (
+    QRFFeatures,
+    TrainQuantileRegressionRandomForests,
 )
 from improver.synthetic_data.set_up_test_cubes import set_up_spot_variable_cube
+from improver_tests.calibration.quantile_regression_random_forests_calibration.helper_functions import (
+    reduce_member_frame,
+)
 
 pytest.importorskip("quantile_forest")
 
@@ -425,6 +436,75 @@ def _create_ancil_file(tmp_path, site_ids):
     return output_path, cube
 
 
+@pytest.mark.parametrize(
+    "cube_source", ["matching", "unrelated", "deterministic", "empty", "none"]
+)
+def test_add_static_features_uses_parsed_features(tmp_path, cube_source):
+    plugin = PrepareAndTrainQRF(
+        feature_config={
+            "air_temperature": ["mean"],
+            "distance_to_water": ["static"],
+            "wind_from_direction": ["static"],
+        },
+        target_cf_name="air_temperature",
+    )
+    plugin.features = QRFFeatures(
+        ancillaries=("distance_to_water",),
+        deterministic_diagnostics=("wind_from_direction",),
+    )
+    forecast_df = pd.DataFrame(
+        {"wmo_id": SITE_ID, "wind_from_direction": np.full(len(SITE_ID), 90.0)}
+    )
+    expected = forecast_df.copy()
+    if cube_source in ["matching", "unrelated", "deterministic"]:
+        _, cube = _create_ancil_file(tmp_path, SITE_ID)
+        if cube_source == "matching":
+            expected["distance_to_water"] = cube.data
+        elif cube_source == "unrelated":
+            cube.rename("air_temperature")
+        else:
+            cube.rename("wind_from_direction")
+        cubes = iris.cube.CubeList([cube])
+    else:
+        cubes = None if cube_source == "none" else iris.cube.CubeList()
+
+    result = plugin._add_static_features_from_cubes_to_df(forecast_df, cubes)
+
+    pd.testing.assert_frame_equal(result, expected)
+
+
+def test_loading_ignores_time_location_only_variables(monkeypatch):
+    plugin = LoadForTrainQRF(
+        feature_config={
+            "air_temperature": ["mean"],
+            "unused_diagnostic": ["latitude", "hour_of_day"],
+        },
+        parquet_diagnostic_names=["temperature_at_screen_level"],
+        cf_names=["air_temperature"],
+        forecast_periods="6",
+        cycletime="20170103T0000Z",
+        training_length=1,
+        experiments=["latestblend"],
+    )
+    module = "improver.calibration.load_and_train_quantile_regression_random_forest"
+    monkeypatch.setattr(
+        f"{module}.split_netcdf_parquet_pickle",
+        lambda paths: (None, ["forecast.parquet", "truth.parquet"], None),
+    )
+    monkeypatch.setattr(
+        f"{module}.identify_parquet_type",
+        lambda paths: ("forecast.parquet", "truth.parquet"),
+    )
+    forecast = pd.DataFrame({"air_temperature_mean": [280.0], "latitude": [50.0]})
+    truth = pd.DataFrame({"ob_value": [281.0]})
+    monkeypatch.setattr(plugin, "_read_parquet_files", lambda *args: (forecast, truth))
+
+    result_forecast, result_truth, _ = plugin.process([])
+
+    assert result_forecast is forecast
+    assert result_truth is truth
+
+
 def filter_forecast_periods(forecast_df, forecast_periods):
     """Filter the forecast DataFrame to only include the requested forecast periods.
 
@@ -464,6 +544,7 @@ def amend_expected_forecast_df(
     cf_names,
     representation,
     site_id,
+    feature_config=None,
 ):
     """Amend the expected forecast DataFrame to match the output of the plugin."""
     forecast_df = filter_forecast_periods(forecast_df, forecast_periods)
@@ -473,6 +554,41 @@ def amend_expected_forecast_df(
     for column in ["forecast_period", "period"]:
         forecast_df[column] = pd.to_timedelta(forecast_df[column], unit="s")
         forecast_df[column] = forecast_df[column].astype("timedelta64[s]")
+
+    if feature_config is not None:
+        forecast_key_columns = [*site_id, "forecast_reference_time", "forecast_period"]
+        features = QRFFeatures.from_dict(feature_config)
+        expected = None
+        for parquet_name, cf_name in zip(parquet_diagnostic_names, cf_names):
+            diagnostic = forecast_df.loc[
+                forecast_df["diagnostic"] == parquet_name
+            ].copy()
+            diagnostic.rename(columns={"forecast": cf_name}, inplace=True)
+            columns = forecast_key_columns.copy()
+            if expected is None:
+                columns += ["time", *features.location_feature_names]
+            if cf_name in features.deterministic_diagnostics:
+                columns.append(cf_name)
+            grouped = diagnostic.groupby(forecast_key_columns)[cf_name]
+            for spec in features.ensemble_diagnostics:
+                if spec.name == cf_name:
+                    for aggregation in spec.aggregations:
+                        name = f"{cf_name}_{aggregation}"
+                        diagnostic[name] = grouped.transform(str(aggregation))
+                        if str(aggregation) == "mean":
+                            diagnostic[name] = diagnostic[name].astype(np.float32)
+                        if str(aggregation) == "std":
+                            diagnostic[name] = diagnostic[name].fillna(0)
+                        columns.append(name)
+            diagnostic = diagnostic.drop_duplicates(forecast_key_columns)[
+                list(dict.fromkeys(columns))
+            ]
+            expected = (
+                diagnostic
+                if expected is None
+                else expected.merge(diagnostic, on=forecast_key_columns, how="left")
+            )
+        return expected.reset_index(drop=True)
 
     base_df = forecast_df[forecast_df["diagnostic"] == parquet_diagnostic_names[0]]
     for parquet_diagnostic_name, cf_name in zip(
@@ -506,14 +622,32 @@ def amend_expected_forecast_df(
         forecast_df["realization"] = forecast_df["realization"].astype(np.int64)
 
     forecast_df.rename(columns={"forecast": "air_temperature"}, inplace=True)
+    if feature_config is not None:
+        location_features = QRFFeatures.from_dict(feature_config).location_features
+        columns = [
+            *site_id,
+            "forecast_reference_time",
+            "forecast_period",
+            representation,
+            cf_names[0],
+            "time",
+            *map(str, location_features),
+            *cf_names[1:],
+        ]
+        forecast_df = forecast_df.loc[:, list(dict.fromkeys(columns))]
     return forecast_df
 
 
-def amend_expected_truth_df(truth_df, parquet_diagnostic_name):
+def amend_expected_truth_df(truth_df, parquet_diagnostic_name, site_id=None):
     """Amend the expected truth DataFrame to match the output of the plugin."""
     truth_df = truth_df[truth_df["diagnostic"] == parquet_diagnostic_name]
     truth_df["time"] = pd.to_datetime(truth_df["time"], utc=True)
     truth_df["time"] = truth_df["time"].astype("datetime64[s, UTC]")
+    if site_id is not None:
+        if isinstance(site_id, str):
+            site_id = [site_id]
+        columns = [*site_id, "time", "ob_value"]
+        truth_df = truth_df.loc[:, list(dict.fromkeys(columns))]
     return truth_df
 
 
@@ -622,9 +756,10 @@ def test_load_for_qrf(
         cf_names,
         representation,
         site_id,
+        feature_config,
     )
     expected_truth_df = amend_expected_truth_df(
-        expected_truth_df, "temperature_at_screen_level"
+        expected_truth_df, "temperature_at_screen_level", site_id
     )
 
     # Create an instance of LoadForTrainQRF with the required parameters
@@ -658,6 +793,403 @@ def test_load_for_qrf(
         np.testing.assert_almost_equal(cube_inputs[0].data, expected_cube.data)
 
 
+def test_load_for_qrf_projects_columns_and_pushes_filters(tmp_path, monkeypatch):
+    """Test that parquet reads project required columns and push down filters."""
+    forecast_path, _, _ = _create_multi_site_forecast_parquet_file(
+        tmp_path, representation="percentile"
+    )
+    truth_path, _ = _create_multi_site_truth_parquet_file(tmp_path)
+    feature_config = {
+        "air_temperature": ["mean", "std", "altitude"],
+        "wind_speed": ["mean", "std"],
+    }
+    plugin = LoadForTrainQRF(
+        experiments=["latestblend", "recentblend"],
+        feature_config=feature_config,
+        parquet_diagnostic_names=[
+            "temperature_at_screen_level",
+            "wind_speed_at_10m",
+        ],
+        cf_names=["air_temperature", "wind_speed"],
+        forecast_periods="6",
+        cycletime="20170103T0000Z",
+        training_length=2,
+        unique_site_id_keys=["wmo_id"],
+    )
+
+    read_calls = []
+    original_read = plugin._read_dataset
+
+    def read_table_spy(path, *args, **kwargs):
+        read_calls.append((path, kwargs.copy()))
+        return original_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(plugin, "_read_dataset", read_table_spy)
+    plugin([forecast_path, truth_path])
+
+    assert [path for path, _ in read_calls] == [
+        truth_path,
+        forecast_path,
+        forecast_path,
+    ]
+    forecast_calls = [kwargs for path, kwargs in read_calls if path == forecast_path]
+    truth_calls = [kwargs for path, kwargs in read_calls if path == truth_path]
+
+    assert len(forecast_calls) == 2
+    assert len(truth_calls) == 1
+    assert forecast_calls[0]["columns"] == [
+        "wmo_id",
+        "forecast_reference_time",
+        "forecast_period",
+        "percentile",
+        "forecast",
+        "time",
+        "altitude",
+    ]
+    assert forecast_calls[1]["columns"] == [
+        "wmo_id",
+        "forecast_reference_time",
+        "forecast_period",
+        "percentile",
+        "forecast",
+    ]
+    assert truth_calls[0]["columns"] == ["wmo_id", "time", "ob_value"]
+
+    expected_forecast_reference_times = set(
+        get_training_period_cycles("20170103T0000Z", 6 * 3600, 2)
+    )
+    for filters, diagnostic, experiment in zip(
+        (call["filters"] for call in forecast_calls),
+        ("temperature_at_screen_level", "wind_speed_at_10m"),
+        ("latestblend", "recentblend"),
+    ):
+        (predicates,) = filters
+        assert predicates[0] == ("diagnostic", "==", diagnostic)
+        assert predicates[1][:2] == ("forecast_reference_time", "in")
+        assert set(predicates[1][2]) == expected_forecast_reference_times
+        assert predicates[2:] == [
+            ("forecast_period", "in", [6 * 3600]),
+            ("experiment", "==", experiment),
+        ]
+    assert truth_calls[0]["filters"] == [
+        [("diagnostic", "==", "temperature_at_screen_level")]
+    ]
+    assert all(call["observation_filter"] is not None for call in forecast_calls)
+    assert truth_calls[0].get("observation_filter") is None
+
+
+def test_valid_observations():
+    """Rows without an observation or without a site identifier are removed."""
+    truth = pd.DataFrame(
+        {
+            "wmo_id": ["03001", "03002", None, "03004"],
+            "latitude": [50.0, 51.0, 52.0, np.nan],
+            "ob_value": [1.0, np.nan, 3.0, 4.0],
+        }
+    )
+    assert valid_observations(truth, ["wmo_id"]).index.tolist() == [0, 3]
+    assert valid_observations(truth, ["wmo_id", "latitude"]).index.tolist() == [0]
+
+
+def test_load_for_qrf_retains_null_times(tmp_path):
+    """Forecast rows with a null time are not discarded by the observation filter,
+    in the same way as rows with null site identifiers."""
+    forecast_path, source, _ = _create_multi_site_forecast_parquet_file(
+        tmp_path, representation="percentile"
+    )
+    truth_path, _ = _create_multi_site_truth_parquet_file(tmp_path)
+    is_null_time = (source["diagnostic"] == "temperature_at_screen_level") & (
+        source["wmo_id"] == "03001"
+    )
+    source.loc[is_null_time, "time"] = pd.NaT
+    source.to_parquet(forecast_path / "forecast.parquet", index=False)
+    plugin = LoadForTrainQRF(
+        experiments=["latestblend"],
+        feature_config={"air_temperature": ["mean"]},
+        parquet_diagnostic_names=["temperature_at_screen_level"],
+        cf_names=["air_temperature"],
+        forecast_periods="6",
+        cycletime="20170103T0000Z",
+        training_length=2,
+    )
+    forecast, _, _ = plugin([forecast_path, truth_path])
+    assert forecast.loc[forecast["time"].isna(), "wmo_id"].tolist() == ["03001"]
+
+
+def test_load_for_qrf_absent_forecast_with_empty_truth(tmp_path):
+    """An absent target forecast skips training even when the truth is also empty,
+    whereas existing forecasts with empty truth raise."""
+    forecast_path, _, _ = _create_multi_site_forecast_parquet_file(
+        tmp_path, representation="percentile"
+    )
+    truth_path, truth_df = _create_multi_site_truth_parquet_file(tmp_path)
+    truth_df.loc[
+        truth_df["diagnostic"] == "temperature_at_screen_level", "diagnostic"
+    ] = "other_diagnostic"
+    truth_df.to_parquet(truth_path / "truth.parquet", index=False)
+
+    def loader(experiment):
+        return LoadForTrainQRF(
+            experiments=[experiment],
+            feature_config={"air_temperature": ["mean"]},
+            parquet_diagnostic_names=["temperature_at_screen_level"],
+            cf_names=["air_temperature"],
+            forecast_periods="6",
+            cycletime="20170103T0000Z",
+            training_length=2,
+        )
+
+    with pytest.warns(UserWarning, match="The forecast parquet files are empty"):
+        assert loader("absent_experiment")([forecast_path, truth_path]) == (
+            None,
+            None,
+            None,
+        )
+    with pytest.raises(IOError, match="The requested filepath"):
+        loader("latestblend")([forecast_path, truth_path])
+
+
+def test_load_for_qrf_non_matching_later_diagnostic(tmp_path):
+    """A later diagnostic with no rows at the truth sites and times raises a
+    specific error, rather than reporting the diagnostic as absent."""
+    forecast_path, forecast_df, _ = _create_multi_site_forecast_parquet_file(
+        tmp_path, representation="percentile"
+    )
+    truth_path, _ = _create_multi_site_truth_parquet_file(tmp_path)
+    is_wind = forecast_df["diagnostic"] == "wind_speed_at_10m"
+    forecast_df.loc[is_wind, "time"] += pd.Timedelta(days=365)
+    forecast_df.to_parquet(forecast_path / "forecast.parquet", index=False)
+
+    plugin = LoadForTrainQRF(
+        experiments=["latestblend", "recentblend"],
+        feature_config={"air_temperature": ["mean"], "wind_speed": ["mean"]},
+        parquet_diagnostic_names=["temperature_at_screen_level", "wind_speed_at_10m"],
+        cf_names=["air_temperature", "wind_speed"],
+        forecast_periods="6",
+        cycletime="20170103T0000Z",
+        training_length=2,
+    )
+    with pytest.raises(
+        ValueError, match="No rows of the parquet diagnostic wind_speed"
+    ):
+        plugin([forecast_path, truth_path])
+
+
+@pytest.mark.parametrize("site_keys", [["wmo_id"], ["wmo_id", "latitude"]])
+def test_load_prefilters_target_using_normalised_truth_keys(
+    tmp_path, monkeypatch, site_keys
+):
+    forecast_path, source, _ = _create_multi_site_forecast_parquet_file(
+        tmp_path, "percentile"
+    )
+    truth_path, truth = _create_multi_site_truth_parquet_file(tmp_path)
+    target = source.loc[source["diagnostic"] == "temperature_at_screen_level"].copy()
+    target.loc[0, "wmo_id"] = " 03001 "
+    later = target.copy()
+    for column in ("forecast_reference_time", "time"):
+        later[column] -= pd.Timedelta(days=1)
+    if "latitude" in site_keys:
+        # Float site keys are checked during exact matching, not at read time.
+        target.loc[1, "wmo_id"] = "03001"
+    pd.concat([target, later]).to_parquet(
+        forecast_path / "forecast.parquet", index=False
+    )
+    valid = truth.loc[
+        (truth["diagnostic"] == "temperature_at_screen_level")
+        & (truth["wmo_id"] == "03001")
+    ].copy()
+    valid["wmo_id"] = "03001  "
+    invalid = valid.assign(wmo_id="03002", ob_value=np.nan)
+    pd.concat([valid, valid, invalid]).to_parquet(
+        truth_path / "truth.parquet", index=False
+    )
+    loader = LoadForTrainQRF(
+        feature_config={"air_temperature": ["mean"]},
+        parquet_diagnostic_names=["temperature_at_screen_level"],
+        cf_names=["air_temperature"],
+        forecast_periods="6",
+        cycletime="20170103T0000Z",
+        training_length=2,
+        experiments=["latestblend"],
+        unique_site_id_keys=site_keys,
+    )
+
+    forecast, truth, _ = loader([forecast_path, truth_path])
+
+    means = [281.0, 272.0] if "latitude" in site_keys else [281.0]
+    assert forecast["wmo_id"].tolist() == ["03001"] * len(means)
+    assert forecast["time"].tolist() == (
+        pd.to_datetime(valid["time"], utc=True).tolist() * len(means)
+    )
+    assert forecast["air_temperature_mean"].tolist() == means
+    assert truth["wmo_id"].tolist() == ["03001", "03001", "03002"]
+
+    monkeypatch.setattr(loader, "_observation_filter", lambda *_: None)
+    unfiltered, unfiltered_truth, _ = loader([forecast_path, truth_path])
+    prepare = PrepareAndTrainQRF(
+        {"air_temperature": ["mean"]}, "air_temperature", unique_site_id_keys=site_keys
+    )
+    expected = prepare.filter_bad_sites(unfiltered, unfiltered_truth)
+    actual = prepare.filter_bad_sites(forecast, truth)
+    for result, baseline in zip(actual, expected):
+        pd.testing.assert_frame_equal(
+            result.reset_index(drop=True), baseline.reset_index(drop=True)
+        )
+
+
+@pytest.mark.parametrize("representation", ["percentile", "realization"])
+def test_load_reduces_independent_members_and_duplicates(tmp_path, representation):
+    """Members and duplicates in one diagnostic cannot reweight another diagnostic."""
+    forecast_path, source, _ = _create_multi_percentile_forecast_parquet_file(
+        tmp_path, representation
+    )
+    truth_path, _ = _create_multi_percentile_truth_parquet_file(tmp_path)
+    target = source.loc[source["diagnostic"] == "temperature_at_screen_level"].copy()
+    wind = source.loc[source["diagnostic"] == "wind_speed_at_10m"].iloc[:3].copy()
+    wind[representation] = [25, 50, 75] if representation == "percentile" else [0, 2, 9]
+    deterministic = source.loc[source["diagnostic"] == "wind_direction_at_10m"].copy()
+    deterministic[representation] = np.nan
+    duplicate = target.iloc[[0]].copy()
+    duplicate["forecast"] = 999.0
+    pd.concat([target, wind, deterministic, duplicate], ignore_index=True).to_parquet(
+        forecast_path / "forecast.parquet", index=False
+    )
+    loader = LoadForTrainQRF(
+        feature_config={
+            "air_temperature": ["mean", "std", "members_above_273"],
+            "wind_speed": ["mean"],
+            "wind_from_direction": ["static"],
+        },
+        parquet_diagnostic_names=[
+            "temperature_at_screen_level",
+            "wind_speed_at_10m",
+            "wind_direction_at_10m",
+        ],
+        cf_names=["air_temperature", "wind_speed", "wind_from_direction"],
+        forecast_periods="6",
+        cycletime="20170103T0000Z",
+        training_length=2,
+        experiments=["latestblend", "recentblend", "recentblend"],
+    )
+    duplicate_warning = "duplicate forecast/member keys"
+    with pytest.warns(UserWarning, match=duplicate_warning) as warnings:
+        forecast, _, _ = loader([forecast_path, truth_path])
+    duplicate_count = sum(
+        issubclass(warning.category, UserWarning)
+        and duplicate_warning in str(warning.message)
+        for warning in warnings
+    )
+    assert duplicate_count == 2
+    assert len(forecast) == 1
+    np.testing.assert_allclose(
+        forecast[
+            [
+                "air_temperature_mean",
+                "air_temperature_std",
+                "air_temperature_members_above_273",
+                "wind_speed_mean",
+                "wind_from_direction",
+            ]
+        ],
+        [[275.6, np.std([272, 274, 275, 277, 280], ddof=1), 4, 9, 90]],
+    )
+    assert not {"percentile", "realization", "air_temperature"}.intersection(
+        forecast.columns
+    )
+
+
+@pytest.mark.parametrize(
+    "column", ["forecast_reference_time", "forecast_period", "wmo_id"]
+)
+@pytest.mark.parametrize("invalid", ["missing", "null"])
+def test_load_validates_forecast_keys_after_filtering(tmp_path, column, invalid):
+    """Null cycle or lead-time rows can be excluded by normal Parquet filters."""
+    forecast_path, source, _ = _create_multi_site_forecast_parquet_file(
+        tmp_path, "percentile"
+    )
+    truth_path, _ = _create_multi_site_truth_parquet_file(tmp_path)
+    if invalid == "missing":
+        source = source.drop(columns=column)
+    else:
+        if column == "forecast_period":
+            source[column] = source[column].astype("Int64")
+        source.loc[0, column] = None
+    source.to_parquet(forecast_path / "forecast.parquet", index=False)
+    loader = LoadForTrainQRF(
+        feature_config={"air_temperature": ["mean"]},
+        parquet_diagnostic_names=["temperature_at_screen_level"],
+        cf_names=["air_temperature"],
+        forecast_periods="6",
+        cycletime="20170103T0000Z",
+        training_length=2,
+        experiments=["latestblend"],
+    )
+    if column == "wmo_id":
+        with pytest.raises(ValueError, match=f"Diagnostic 'air_temperature'.*{column}"):
+            loader._read_parquet_files(forecast_path, truth_path)
+    else:
+        forecast, truth = loader._read_parquet_files(forecast_path, truth_path)
+        if invalid == "missing":
+            assert forecast is truth is None
+        else:
+            assert forecast["wmo_id"].tolist() == SITE_ID[1:]
+
+
+def test_load_then_train_transforms_before_reduction(tmp_path, monkeypatch):
+    """Loading and training compose without repeating the forecast transformation."""
+    forecast_path, _, _ = _create_multi_percentile_forecast_parquet_file(
+        tmp_path, "percentile"
+    )
+    truth_path, _ = _create_multi_percentile_truth_parquet_file(tmp_path)
+    config = {"air_temperature": ["mean", "std", "members_above_273"]}
+    forecast, truth, cubes = LoadForTrainQRF(
+        feature_config=config,
+        parquet_diagnostic_names=["temperature_at_screen_level"],
+        cf_names=["air_temperature"],
+        forecast_periods="6",
+        cycletime="20170103T0000Z",
+        training_length=2,
+        experiments=["latestblend"],
+        transformation="log",
+        pre_transform_addition=1,
+    )([forecast_path, truth_path])
+    fit = Mock()
+    monkeypatch.setattr(TrainQuantileRegressionRandomForests, "fit_qrf", fit)
+    PrepareAndTrainQRF(
+        config, "air_temperature", transformation="log", pre_transform_addition=1
+    )(forecast, truth, cubes)
+    values = np.log(np.array([272, 274, 275, 277, 280], dtype=np.float32) + 1)
+    np.testing.assert_allclose(
+        fit.call_args.args[0],
+        [[values.mean(), values.std(ddof=1), 4]],
+        rtol=1e-5,
+    )
+    np.testing.assert_allclose(fit.call_args.args[1], [np.log(277)])
+
+    from improver.cli.train_quantile_regression_random_forest import process
+
+    fit.reset_mock()
+    process(
+        forecast_path,
+        truth_path,
+        feature_config=config,
+        parquet_diagnostic_names=["temperature_at_screen_level"],
+        cf_names=["air_temperature"],
+        forecast_periods="6",
+        cycletime="20170103T0000Z",
+        training_length=2,
+        experiments=["latestblend"],
+        transformation="log",
+        pre_transform_addition=1,
+    )
+    np.testing.assert_allclose(
+        fit.call_args.args[0],
+        [[values.mean(), values.std(ddof=1), 4]],
+        rtol=1e-5,
+    )
+    np.testing.assert_allclose(fit.call_args.args[1], [np.log(277)])
+
+
 def test_load_for_qrf_ignores_initial_deterministic_file_for_schema_detection(
     tmp_path,
 ):
@@ -686,12 +1218,13 @@ def test_load_for_qrf_ignores_initial_deterministic_file_for_schema_detection(
         engine="pyarrow",
     )
 
+    feature_config = {
+        "air_temperature": ["mean", "std", "altitude"],
+        "wind_speed": ["mean", "std"],
+    }
     plugin = LoadForTrainQRF(
         experiments=["latestblend", "recentblend"],
-        feature_config={
-            "air_temperature": ["mean", "std", "altitude"],
-            "wind_speed": ["mean", "std"],
-        },
+        feature_config=feature_config,
         parquet_diagnostic_names=[
             "temperature_at_screen_level",
             "wind_speed_at_10m",
@@ -710,9 +1243,10 @@ def test_load_for_qrf_ignores_initial_deterministic_file_for_schema_detection(
         ["air_temperature", "wind_speed"],
         "percentile",
         ["wmo_id"],
+        feature_config,
     )
     expected_truth_df = amend_expected_truth_df(
-        expected_truth_df, "temperature_at_screen_level"
+        expected_truth_df, "temperature_at_screen_level", ["wmo_id"]
     )
 
     forecast_df, truth_df, _ = plugin([forecast_path, truth_path])
@@ -751,12 +1285,13 @@ def test_load_for_qrf_with_mixed_whitespace_padding_in_forecast_inputs(tmp_path)
         forecast_path / "forecast.parquet", index=False, engine="pyarrow"
     )
 
+    feature_config = {
+        "air_temperature": ["mean", "std", "altitude"],
+        "wind_speed": ["mean", "std"],
+    }
     plugin = LoadForTrainQRF(
         experiments=["latestblend", "recentblend"],
-        feature_config={
-            "air_temperature": ["mean", "std", "altitude"],
-            "wind_speed": ["mean", "std"],
-        },
+        feature_config=feature_config,
         parquet_diagnostic_names=["temperature_at_screen_level", "wind_speed_at_10m"],
         cf_names=["air_temperature", "wind_speed"],
         forecast_periods="6:18:6",
@@ -774,9 +1309,10 @@ def test_load_for_qrf_with_mixed_whitespace_padding_in_forecast_inputs(tmp_path)
         ["air_temperature", "wind_speed"],
         "percentile",
         ["wmo_id"],
+        feature_config,
     )
     expected_truth_df = amend_expected_truth_df(
-        expected_truth_df, "temperature_at_screen_level"
+        expected_truth_df, "temperature_at_screen_level", ["wmo_id"]
     )
     pd.testing.assert_frame_equal(
         forecast_df,
@@ -898,6 +1434,13 @@ def test_load_for_qrf_mismatches(
             "percentile",
         ),
         (
+            "non_overlapping_truth_time",
+            _create_multi_site_forecast_parquet_file,
+            _create_multi_site_truth_parquet_file,
+            "6:18:6",
+            "percentile",
+        ),
+        (
             "missing_static_feature",
             _create_multi_site_forecast_parquet_file,
             _create_multi_site_truth_parquet_file,
@@ -974,7 +1517,10 @@ def test_unexpected_loading(
     feature_config = {"air_temperature": ["mean", "std", "altitude"]}
 
     forecast_path, _, _ = forecast_creation(tmp_path, representation)
-    truth_path, _ = truth_creation(tmp_path)
+    truth_path, truth_source = truth_creation(tmp_path)
+    if exception == "non_overlapping_truth_time":
+        truth_source["time"] += pd.Timedelta(days=365)
+        truth_source.to_parquet(truth_path / "truth.parquet", index=False)
     file_paths = [forecast_path, truth_path]
 
     experiments = ["latestblend"]
@@ -1002,26 +1548,42 @@ def test_unexpected_loading(
             )
         return
 
-    # Create an instance of LoadForTrainQRF with the required parameters
-    plugin = LoadForTrainQRF(
-        experiments=experiments,
-        feature_config=feature_config,
-        parquet_diagnostic_names=parquet_diagnostic_names,
-        cf_names=cf_names,
-        forecast_periods=forecast_periods,
-        cycletime="20170103T0000Z",
-        training_length=2,
-    )
+    def create_plugin():
+        return LoadForTrainQRF(
+            experiments=experiments,
+            feature_config=feature_config,
+            parquet_diagnostic_names=parquet_diagnostic_names,
+            cf_names=cf_names,
+            forecast_periods=forecast_periods,
+            cycletime="20170103T0000Z",
+            training_length=2,
+        )
+
+    # Invalid forecast periods are rejected when the plugin is created.
+    invalid_periods_messages = {
+        "alternative_forecast_period": "The forecast_periods argument",
+        "forecast_period_range_too_few_parts": "exactly 3 parts",
+        "forecast_period_range_too_many_parts": "exactly 3 parts",
+    }
+    if exception in invalid_periods_messages:
+        with pytest.raises(ValueError, match=invalid_periods_messages[exception]):
+            create_plugin()
+        return
+
+    plugin = create_plugin()
 
     if exception == "non_matching_truth":
         with pytest.raises(IOError, match="The requested filepath"):
             plugin(file_paths)
+    elif exception == "non_overlapping_truth_time":
+        with pytest.warns(UserWarning, match="matching the truth data"):
+            assert plugin(file_paths) == (None, None, None)
     elif exception == "missing_static_feature":
         feature_config = {
             "wind_speed": ["mean", "std"],
             "distance_to_water": ["static"],
         }
-        plugin.feature_config = feature_config
+        plugin.features = QRFFeatures.from_dict(feature_config)
         with pytest.raises(ValueError, match="The features requested in the"):
             plugin.process(file_paths=file_paths)
     elif exception == "missing_dynamic_feature":
@@ -1029,7 +1591,7 @@ def test_unexpected_loading(
             "wind_speed": ["mean", "std"],
             "air_temperature": ["mean", "std"],
         }
-        plugin.feature_config = feature_config
+        plugin.features = QRFFeatures.from_dict(feature_config)
         with pytest.raises(ValueError, match="The features requested in the"):
             plugin.process(file_paths=file_paths)
     elif exception == "incorrect_dynamic_feature_experiment":
@@ -1037,20 +1599,13 @@ def test_unexpected_loading(
             "wind_speed": ["mean", "std"],
             "air_temperature": ["mean", "std", "altitude"],
         }
-        plugin.feature_config = feature_config
+        plugin.features = QRFFeatures.from_dict(feature_config)
         with pytest.raises(ValueError, match="The requested parquet diagnostic"):
             plugin(file_paths)
     elif exception == "no_percentile_realization":
-        with pytest.raises(ValueError, match="The forecast parquet file"):
-            plugin(file_paths)
-    elif exception == "alternative_forecast_period":
-        with pytest.raises(ValueError, match="The forecast_periods argument"):
-            plugin(file_paths)
-    elif exception == "forecast_period_range_too_few_parts":
-        with pytest.raises(ValueError, match="exactly 3 parts"):
-            plugin(file_paths)
-    elif exception == "forecast_period_range_too_many_parts":
-        with pytest.raises(ValueError, match="exactly 3 parts"):
+        with pytest.raises(
+            ValueError, match="contain neither 'percentile' nor 'realization' fields"
+        ):
             plugin(file_paths)
     elif exception == "no_quantile_forest_package":
         plugin.quantile_forest_installed = False
@@ -1171,6 +1726,14 @@ def test_prepare_and_train_qrf(
     if feature_config == {}:
         pytest.skip("No features to train on")
 
+    forecast_df = reduce_member_frame(
+        forecast_df,
+        QRFFeatures.from_dict(feature_config),
+        target_cf_name,
+        "log",
+        1,
+        site_id,
+    )
     plugin_inputs = {"forecast_df": forecast_df, "truth_df": truth_df}
     if include_static:
         plugin_inputs["cube_inputs"] = iris.cube.CubeList([ancil_cube])
