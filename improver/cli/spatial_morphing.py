@@ -90,8 +90,8 @@ def process(
             "sigmoid_clip_limit": 20.0}
         suppression_stages (list or None):
             Comma-separated list of suppression stages to apply during a transition.
-            Supported values are weak_signal, convective, upper_tail, and all.
-            Omit this option to leave suppression off, or specify all to run every
+            Supported values are "weak_signal", "convective", "upper_tail", and "all".
+            Omit this option to leave suppression off, or specify "all" to run every
             stage. A list with no stage names (for example, "" or ",") is invalid.
             This workflow is intended for precipitation-like fields only.
 
