@@ -83,7 +83,8 @@ class _MemberCount:
 
     threshold: float
 
-    def _is_counted(self, values: pd.Series, threshold: float) -> pd.Series:
+    def _threshold_mask(self, values: pd.Series, threshold: float) -> pd.Series:
+        """Mark members that satisfy this aggregation's threshold comparison."""
         raise NotImplementedError
 
     def apply(
@@ -94,8 +95,8 @@ class _MemberCount:
         **_,
     ) -> pd.Series:
         """threshold_transform converts the threshold into the data's space."""
-        counted = self._is_counted(values, threshold_transform(self.threshold))
-        return counted.groupby(by, sort=False).sum().astype(values.dtype)
+        mask = self._threshold_mask(values, threshold_transform(self.threshold))
+        return mask.groupby(by, sort=False).sum().astype(values.dtype)
 
 
 @dataclass(frozen=True)
@@ -105,7 +106,7 @@ class MembersBelow(_MemberCount):
     def __str__(self) -> str:
         return f"members_below_{self.threshold:g}"
 
-    def _is_counted(self, values: pd.Series, threshold: float) -> pd.Series:
+    def _threshold_mask(self, values: pd.Series, threshold: float) -> pd.Series:
         return values < threshold
 
 
@@ -116,7 +117,7 @@ class MembersAbove(_MemberCount):
     def __str__(self) -> str:
         return f"members_above_{self.threshold:g}"
 
-    def _is_counted(self, values: pd.Series, threshold: float) -> pd.Series:
+    def _threshold_mask(self, values: pd.Series, threshold: float) -> pd.Series:
         return values > threshold
 
 
