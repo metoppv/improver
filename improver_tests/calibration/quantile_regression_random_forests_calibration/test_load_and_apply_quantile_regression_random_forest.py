@@ -6,6 +6,7 @@
 
 from unittest.mock import Mock
 
+import iris.analysis
 import numpy as np
 import pandas as pd
 import pytest
@@ -291,6 +292,51 @@ def test_nonpredictor_target_is_rebadged_for_case_alignment():
     np.testing.assert_allclose(model.predict.call_args.args[0], [[6], [8]])
     np.testing.assert_allclose(result.data, [[1, 3], [2, 4]])
     assert result.shape == target.shape
+
+
+def _mean_feature_model(n_quantiles):
+    """Mock model predicting the first feature for every quantile."""
+    model = Mock()
+    model.predict.side_effect = lambda features, **_: np.repeat(
+        features[:, :1], n_quantiles, axis=1
+    )
+    return model
+
+
+@pytest.mark.parametrize("layout", ["descending_sites", "site_first"])
+def test_calibrated_values_placed_by_site(layout):
+    """Calibrated values are written to the site they were computed for, even when
+    the DataFrame rows are not in the cube's site order or the member dimension
+    is not leading."""
+    target = _create_forecasts(
+        "20170103T0000Z", "20170103T1200Z", np.array([2, 6, 10]), return_cube=True
+    )
+    if layout == "descending_sites":
+        target = target[:, ::-1]
+        target.coord("spot_index").points = [1, 0]
+    else:
+        target.transpose([1, 0])
+    site_means = target.collapsed("realization", iris.analysis.MEAN).data
+    result = PrepareAndApplyQRF({"wind_speed_at_10m": ["mean"]}, "wind_speed_at_10m")(
+        CubeList([target]), (_mean_feature_model(3), None, 0)
+    )
+    assert result.shape == target.shape
+    member_dim = result.coord_dims("realization")[0]
+    np.testing.assert_allclose(
+        result.data, np.moveaxis(np.broadcast_to(site_means, (3, 2)), 0, member_dim)
+    )
+
+
+def test_target_without_member_coordinate():
+    """A clear error is raised if the target has no realization or percentile."""
+    target = _create_forecasts(
+        "20170103T0000Z", "20170103T1200Z", np.array([2, 6, 10]), return_cube=True
+    )
+    target.remove_coord("realization")
+    with pytest.raises(ValueError, match="must have a realization or percentile"):
+        PrepareAndApplyQRF({"wind_speed_at_10m": ["mean"]}, "wind_speed_at_10m")(
+            CubeList([target]), (_mean_feature_model(3), None, 0)
+        )
 
 
 # Disable ruff formatting to keep the parameter combinations aligned for readability.
@@ -616,6 +662,20 @@ def test_get_inputs_ignores_time_location_only_variables(target_is_predictor):
     inputs, target = plugin._get_inputs(CubeList([cube]), qrf_model=object())
     assert target is cube
     assert len(inputs) == int(target_is_predictor)
+
+
+def test_get_inputs_does_not_modify_caller_cubelist():
+    """Excluding a non-predictor target does not remove it from the caller's list."""
+    plugin = PrepareAndApplyQRF({"air_temperature": ["mean"]}, "wind_speed_at_10m")
+    target = _create_forecasts(
+        "20170103T0000Z", "20170103T1200Z", np.array([1, 2, 3]), return_cube=True
+    )
+    dynamic = target.copy()
+    dynamic.rename("air_temperature")
+    cubes = CubeList([target, dynamic])
+    inputs, _ = plugin._get_inputs(cubes, qrf_model=object())
+    assert list(inputs) == [dynamic]
+    assert len(cubes) == 2 and cubes[0] is target
 
 
 def test_missing_static_feature(set_up_for_unexpected):
