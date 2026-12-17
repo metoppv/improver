@@ -26,6 +26,7 @@ def process(
     record_run_attr: str = None,
     spatial_weights_from_mask=False,
     fuzzy_length=20000.0,
+    pair_realizations_by_position=False,
 ):
     """Runs weighted blending.
 
@@ -86,6 +87,8 @@ def process(
             spatially based on where there is masked data in the data we are
             blending. The spatial weights are calculated using the
             SpatiallyVaryingWeightsFromMask plugin.
+            When blending models with different masks across realizations,
+            spatial weights are calculated separately for each realization.
         fuzzy_length (float):
             When calculating spatially varying weights we can smooth the
             weights so that areas close to areas that are masked have lower
@@ -96,6 +99,10 @@ def process(
             integer. Assumes the grid spacing is the same in the x and y
             directions and raises an error if this is not true. See
             SpatiallyVaryingWeightsFromMask for more details.
+        pair_realizations_by_position (bool):
+            For a model blend of exactly two equally sized ensembles, pair
+            members in input order instead of matching realization IDs.
+            The output uses the first input's realization IDs.
 
     Returns:
         iris.cube.Cube:
@@ -145,4 +152,5 @@ def process(
         spatial_weights=spatial_weights_from_mask,
         fuzzy_length=fuzzy_length,
         attributes_dict=attributes_config,
+        pair_realizations_by_position=pair_realizations_by_position,
     )

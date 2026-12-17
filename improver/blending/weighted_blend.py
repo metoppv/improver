@@ -135,14 +135,58 @@ class MergeCubesForWeightedBlending(BasePlugin):
             cube.add_aux_coord(new_model_id_coord)
             cube.add_aux_coord(new_model_coord)
 
+    def _align_realizations_by_position(self, cubes: List[Cube]) -> None:
+        """
+        Align the realization coordinates of two ensembles before merging.
+
+        Replace the second cube's realization coordinate with a copy of the
+        first cube's and move the realization axis to the same position.
+        This modifies the second cube in place without reordering its members,
+        so the blend pairs members by position rather than by their original IDs.
+
+        Args:
+            cubes:
+                Two ensemble cubes in blend input order. The first cube
+                supplies the realization coordinate and axis position.
+
+        Raises:
+            ValueError:
+                If this is not a model blend of exactly two cubes, either cube
+                lacks a realization dimension coordinate, or the ensemble sizes
+                differ.
+        """
+        if "model" not in self.blend_coord or len(cubes) != 2:
+            raise ValueError("Positional pairing requires a model blend of two cubes.")
+        reference, forecast = cubes
+        reference_coords = reference.coords("realization", dim_coords=True)
+        forecast_coords = forecast.coords("realization", dim_coords=True)
+        if not reference_coords or not forecast_coords:
+            raise ValueError("Positional pairing requires two realization dimensions.")
+        (reference_coord,) = reference_coords
+        (forecast_coord,) = forecast_coords
+        if len(reference_coord.points) != len(forecast_coord.points):
+            raise ValueError(
+                "Positional pairing requires equal ensemble sizes: "
+                f"got {len(reference_coord.points)} and {len(forecast_coord.points)}."
+            )
+        (reference_axis,) = reference.coord_dims(reference_coord)
+        (forecast_axis,) = forecast.coord_dims(forecast_coord)
+        forecast.remove_coord(forecast_coord)
+        forecast.add_dim_coord(reference_coord.copy(), forecast_axis)
+        order = list(range(forecast.ndim))
+        order.insert(reference_axis, order.pop(forecast_axis))
+        forecast.transpose(order)
+
     def process(
         self,
         cubes_in: Union[List[Cube], Cube, CubeList],
         cycletime: Optional[str] = None,
+        *,
+        pair_realizations_by_position: bool = False,
     ) -> Cube:
         """
         Prepares merged input cube for cycle and grid blending. Makes updates to
-        metadata (attributes and time-type coordinates) ONLY in so far as these are
+        metadata (attributes and coordinates) only in so far as these are
         needed to ensure inputs can be merged into a single cube.
 
         Args:
@@ -151,6 +195,10 @@ class MergeCubesForWeightedBlending(BasePlugin):
             cycletime:
                 The cycletime in a YYYYMMDDTHHMMZ format e.g. 20171122T0100Z.
                 Can be used in rationalise_blend_time_coordinates.
+            pair_realizations_by_position:
+                For a model blend of two equal-sized ensembles, align the
+                second cube's realization coordinate to the first without
+                changing the order of the members.
 
         Returns:
             Merged cube.
@@ -158,13 +206,17 @@ class MergeCubesForWeightedBlending(BasePlugin):
         Raises:
             ValueError:
                 If self.blend_coord is not present on all cubes (unless
-                blending over models)
+                blending over models), or positional pairing is requested for
+                anything other than a model blend of two equal-sized ensembles.
         """
         cubelist = (
             [cubes_in.copy()]
             if isinstance(cubes_in, iris.cube.Cube)
             else [cube.copy() for cube in cubes_in]
         )
+
+        if pair_realizations_by_position:
+            self._align_realizations_by_position(cubelist)
 
         if self.record_run_attr is not None and self.model_id_attr is not None:
             store_record_run_as_coord(
@@ -659,10 +711,10 @@ class WeightedBlendAcrossWholeDimension(PostProcessingPlugin):
             cube:
                 Cube to blend across the coord.
             weights:
-                Cube of blending weights. This will have 1 or 3 dimensions,
-                corresponding either to blend dimension on the input cube with or
-                without and additional 2 spatial dimensions. If None, the input cube
-                is blended with equal weights across the blending dimension.
+                Cube of blending weights over the blend dimension, optionally
+                with spatial dimensions and a realization dimension for
+                member-specific spatial weights. If None, the input cube is
+                blended with equal weights across the blending dimension.
 
         Returns:
             Containing the weighted blend across the chosen coordinate (typically

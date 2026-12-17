@@ -727,6 +727,95 @@ class Test_process_spatial_weights(unittest.TestCase):
         np.testing.assert_array_almost_equal(result.data, expected_data)
 
 
+def test_blend_with_member_specific_masks():
+    """Each member uses its own mask for fallback and edge smoothing."""
+    data = np.full((2, 2, 5), 10, dtype=np.float32)
+    model_id_attr = "mosg__model_configuration"
+    forecast = set_up_variable_cube(
+        data,
+        spatial_grid="equalarea",
+        realizations=[11, 7],
+        attributes={model_id_attr: "model_a"},
+    )
+    masked_data = np.ma.array(
+        data + np.array([10, 20], dtype=np.float32)[:, None, None]
+    )
+    masked_data[0, :, 0] = np.ma.masked
+    masked_data[1, :, -1] = np.ma.masked
+    other_forecast = set_up_variable_cube(
+        masked_data,
+        spatial_grid="equalarea",
+        realizations=[11, 7],
+        attributes={model_id_attr: "model_b"},
+    )
+    x_spacing = np.diff(forecast.coord(axis="x").points)[0]
+    plugin = WeightAndBlend("model_configuration", "linear", y0val=1, ynval=1)
+
+    result = plugin(
+        forecast,
+        other_forecast,
+        model_id_attr=model_id_attr,
+        record_run_attr="mosg__model_run",
+        cycletime="20171110T0000Z",
+        spatial_weights=True,
+        fuzzy_length=2 * x_spacing,
+    )
+
+    expected = {11: [10, 12.5, 15, 15, 15], 7: [20, 20, 20, 15, 10]}
+    assert set(result.coord("realization").points) == expected.keys()
+    assert not np.ma.is_masked(result.data)
+    for member in result.slices_over("realization"):
+        member_id = member.coord("realization").points[0]
+        np.testing.assert_allclose(member.data, [expected[member_id]] * 2)
+
+
+def test_model_blend_pair_realizations_by_position():
+    """The plugin can pair ensemble members without changing the inputs."""
+    model_id_attr = "mosg__model_configuration"
+    data = np.arange(8, dtype=np.float32).reshape(2, 2, 2)
+    first = set_up_variable_cube(
+        data, realizations=[7, 11], attributes={model_id_attr: "model_a"}
+    )
+    first.transpose([1, 0, 2])
+    second = set_up_variable_cube(
+        data + 2, realizations=[11, 7], attributes={model_id_attr: "model_b"}
+    )
+    cubes = iris.cube.CubeList([first, second])
+    plugin = WeightAndBlend("model_configuration", "linear", y0val=1, ynval=1)
+    kwargs = dict(model_id_attr=model_id_attr, cycletime="20171110T0000Z")
+
+    with pytest.raises(iris.exceptions.MergeError, match="realization"):
+        plugin(cubes, **kwargs)
+
+    result = plugin(cubes, pair_realizations_by_position=True, **kwargs)
+    np.testing.assert_array_equal(result.coord("realization").points, [7, 11])
+    assert result.coord_dims("realization") == (1,)
+    np.testing.assert_allclose(result.data, first.data + 1)
+    np.testing.assert_array_equal(second.coord("realization").points, [11, 7])
+
+
+def test_positional_pairing_rejects_unequal_ensembles():
+    """Positional pairing cannot discard unmatched members."""
+    model_id_attr = "mosg__model_configuration"
+    first = set_up_variable_cube(
+        np.zeros((2, 2, 2), dtype=np.float32),
+        attributes={model_id_attr: "model_a"},
+    )
+    second = set_up_variable_cube(
+        np.zeros((3, 2, 2), dtype=np.float32),
+        attributes={model_id_attr: "model_b"},
+    )
+    plugin = WeightAndBlend("model_configuration", "linear", y0val=1, ynval=1)
+
+    with pytest.raises(ValueError, match="requires equal ensemble sizes"):
+        plugin(
+            first,
+            second,
+            model_id_attr=model_id_attr,
+            pair_realizations_by_position=True,
+        )
+
+
 @pytest.mark.parametrize("diagnostic", ["wind_speed", "wind_speed_at_hubheight"])
 def test_blend_deterministic_and_ensemble_wind_probabilities(diagnostic):
     """Regular and hub-height winds use the same probabilistic blend pipeline."""

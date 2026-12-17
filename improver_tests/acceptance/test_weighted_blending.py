@@ -6,7 +6,11 @@
 Tests for the weighted-blending CLI
 """
 
+import iris
+import numpy as np
 import pytest
+
+from improver.synthetic_data.set_up_test_cubes import set_up_variable_cube
 
 from . import acceptance as acc
 
@@ -18,6 +22,41 @@ run_cli = acc.run_cli(CLI)
 
 ATTRIBUTES_PATH = acc.kgo_root() / "weighted_blending/attributes.json"
 BLEND_WEIGHTS_PATH = acc.kgo_root() / "weighted_blending/blending_weights.json"
+
+
+def test_pair_realizations_by_position(tmp_path):
+    """Blend NetCDF inputs with different realization IDs in member order."""
+    data = np.arange(8, dtype=np.float32).reshape(2, 2, 2)
+    model_id_attr = "mosg__model_configuration"
+    first = set_up_variable_cube(
+        data, realizations=[7, 11], attributes={model_id_attr: "model_a"}
+    )
+    second = set_up_variable_cube(
+        data + 2, realizations=[41, 31], attributes={model_id_attr: "model_b"}
+    )
+    first_path = str(tmp_path / "first.nc")
+    second_path = str(tmp_path / "second.nc")
+    output_path = str(tmp_path / "output.nc")
+    iris.save(first, first_path)
+    iris.save(second, second_path)
+
+    run_cli(
+        [
+            first_path,
+            second_path,
+            "--coordinate=model_configuration",
+            f"--model-id-attr={model_id_attr}",
+            "--cycletime=20171110T0000Z",
+            "--y0val=1",
+            "--ynval=1",
+            "--pair-realizations-by-position",
+            f"--output={output_path}",
+        ]
+    )
+
+    result = iris.load_cube(output_path)
+    np.testing.assert_array_equal(result.coord("realization").points, [7, 11])
+    np.testing.assert_allclose(result.data, data + 1)
 
 
 def test_basic_nonlin(tmp_path):
