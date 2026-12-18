@@ -220,6 +220,34 @@ def test_init_invalid_morphing_method():
         SpatialMorphing(forecast_period=22500, cluster_number=0, morphing_method="bad")
 
 
+def test_init_selects_all_stages_when_requested():
+    """Requesting all stages selects them in execution order."""
+    plugin = SpatialMorphing(
+        forecast_period=22500,
+        cluster_number=0,
+        suppression_stages=("all",),
+    )
+
+    assert plugin._suppression_plugin.suppression_stages == (
+        "weak_signal",
+        "convective",
+        "upper_tail",
+    )
+
+
+@pytest.mark.parametrize("suppression_stages", [[], ("", " ")])
+def test_init_rejects_empty_suppression_stages(suppression_stages):
+    """Raise an error if the supplied stage list contains no names."""
+    with pytest.raises(
+        ValueError, match="suppression_stages must contain at least one stage name"
+    ):
+        SpatialMorphing(
+            forecast_period=22500,
+            cluster_number=0,
+            suppression_stages=suppression_stages,
+        )
+
+
 def test_init_invalid_transition_weights_scheme():
     """Test invalid transition weight scheme raises a ValueError."""
     with pytest.raises(
@@ -1501,7 +1529,6 @@ def test_process_applies_weak_signal_suppression_for_transition(mock_morph):
         cluster_number=17,
         transitions=make_transitions(),
         model_path="/apath/to/model",
-        apply_suppression=False,
     )
 
     suppressed_plugin = SpatialMorphing(
@@ -1509,7 +1536,6 @@ def test_process_applies_weak_signal_suppression_for_transition(mock_morph):
         cluster_number=17,
         transitions=make_transitions(),
         model_path="/apath/to/model",
-        apply_suppression=True,
         suppression_config={
             "occurrence_threshold": 0.0,
             "showery_weight_factor": 0.0,
@@ -1556,6 +1582,12 @@ def test_process_applies_weak_signal_suppression_for_transition(mock_morph):
 # ============================================================================
 # SpatialMorphingSuppression process tests
 # ============================================================================
+
+
+def test_suppression_rejects_unknown_stage_with_all():
+    """Requesting all stages must not hide an unsupported stage name."""
+    with pytest.raises(ValueError, match="Unsupported suppression stage: typo"):
+        SpatialMorphingSuppression(suppression_stages=("all", "typo"))
 
 
 def test_suppression_process_returns_unchanged_copy_when_no_stages_requested():

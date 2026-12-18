@@ -312,7 +312,6 @@ class SpatialMorphing(BasePlugin):
         model_loader: Any = None,
         transition_weights_scheme: str = "linear",
         morphing_method: str = "google_film",
-        apply_suppression: bool = False,
         suppression_config: dict[str, Any] | None = None,
         suppression_stages: list[str] | tuple[str, ...] | None = None,
     ) -> None:
@@ -347,12 +346,11 @@ class SpatialMorphing(BasePlugin):
                 Supported values are "linear" and "smoothstep".
             morphing_method: Spatial morphing backend to use for transitions.
                 Supported values are "google_film" (default) and "linear".
-            apply_suppression: If True, apply the local suppression workflow to the
-                morphed result.
             suppression_config: Optional dictionary of tuning parameters for the
                 local suppression workflow.
-            suppression_stages: Optional list of suppression stages to apply. Supported
-                values are "weak_signal", "convective", and "upper_tail".
+            suppression_stages: Stages to apply during a transition. Supported
+                values are "weak_signal", "convective", "upper_tail", and "all".
+                Defaults to None (no suppression). Specify "all" to run every stage.
 
         Returns:
             None.
@@ -360,6 +358,7 @@ class SpatialMorphing(BasePlugin):
         Raises:
             ValueError: If transition_weights_scheme is not recognised.
             ValueError: If morphing_method is not recognised.
+            ValueError: If the stage list contains no names or an unsupported name.
         """
         self.forecast_period = forecast_period
         self.cluster_number = cluster_number
@@ -380,7 +379,6 @@ class SpatialMorphing(BasePlugin):
         self.model_loader = model_loader
         self.transition_weights_scheme = transition_weights_scheme
         self.morphing_method = morphing_method
-        self.apply_suppression = apply_suppression
         self.suppression_config = suppression_config
         self.suppression_stages = suppression_stages
         # Keep suppression as a dedicated plugin so morphing orchestration and
@@ -389,6 +387,14 @@ class SpatialMorphing(BasePlugin):
             suppression_config=self.suppression_config,
             suppression_stages=self.suppression_stages,
         )
+        if (
+            suppression_stages is not None
+            and not self._suppression_plugin.suppression_stages
+        ):
+            raise ValueError(
+                "suppression_stages must contain at least one stage name. "
+                "Use 'all' to run all stages or omit it to leave suppression off."
+            )
         self.expected_forecast_contributors: list[dict[str, Any]] = []
         self.actual_forecast_contributors: list[dict[str, Any]] = []
 
@@ -1688,7 +1694,11 @@ class SpatialMorphing(BasePlugin):
                 ),
             ]
 
-        if self.apply_suppression and weight is not None and 0.0 < weight < 1.0:
+        if (
+            self._suppression_plugin.suppression_stages
+            and weight is not None
+            and 0.0 < weight < 1.0
+        ):
             result_cube = self._suppression_plugin.process(
                 result_cube,
                 cube_a,
@@ -1862,7 +1872,8 @@ class SpatialMorphingSuppression(BasePlugin):
         """Validate the requested suppression stages and return canonical names.
 
         If no suppression stages are specified, an empty tuple is returned so that
-        no suppression is applied by default.
+        no suppression is applied by default. The name "all" selects every stage,
+        but any other names provided must still be valid.
 
         Args:
             suppression_stages: Optional stage names requested by the caller.
@@ -1889,16 +1900,17 @@ class SpatialMorphingSuppression(BasePlugin):
         if not cleaned:
             return ()
 
-        if "all" in cleaned:
-            return _SUPPRESSION_CANONICAL_STAGES
-
-        unsupported = sorted(cleaned - set(_SUPPRESSION_CANONICAL_STAGES))
+        supported = (*_SUPPRESSION_CANONICAL_STAGES, "all")
+        unsupported = sorted(cleaned.difference(supported))
         if unsupported:
             raise ValueError(
                 "Unsupported suppression stage: "
                 f"{unsupported[0]}. Supported values are "
-                f"{', '.join(_SUPPRESSION_CANONICAL_STAGES)}."
+                f"{', '.join(supported)}."
             )
+
+        if "all" in cleaned:
+            return _SUPPRESSION_CANONICAL_STAGES
 
         return tuple(
             stage for stage in _SUPPRESSION_CANONICAL_STAGES if stage in cleaned
