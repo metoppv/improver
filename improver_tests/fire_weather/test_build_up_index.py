@@ -3,12 +3,17 @@
 # This file is part of 'IMPROVER' and is released under the BSD 3-Clause license.
 # See LICENSE in the root of the repository for full licensing details.
 
+
 import numpy as np
 import pytest
 from iris.cube import Cube
 
 from improver.fire_weather.build_up_index import BuildUpIndex
-from improver_tests.fire_weather import make_input_cubes
+from improver_tests.fire_weather import (
+    DEFAULT_CYCLE_TIME,
+    INPUT_ATTRIBUTES,
+    make_input_cubes,
+)
 
 
 def input_cubes(
@@ -37,15 +42,11 @@ def input_cubes(
     Returns:
         A tuple of Iris Cubes for DMC and DC.
     """
-    return tuple(
-        make_input_cubes(
-            [
-                ("duff_moisture_code", dmc_val, dmc_units, True),
-                ("drought_code", dc_val, dc_units, False),
-            ],
-            shape=shape,
-        )
-    )
+    cube_args = [
+        ("duff_moisture_code", dmc_val, dmc_units, True, INPUT_ATTRIBUTES),
+        ("drought_code", dc_val, dc_units, False, INPUT_ATTRIBUTES),
+    ]
+    return tuple(make_input_cubes(cube_args, shape=shape))
 
 
 @pytest.mark.parametrize(
@@ -91,7 +92,7 @@ def test__calculate(
             Expected BUI value.
     """
     cubes = input_cubes(dmc_val=dmc_val, dc_val=dc_val)
-    plugin = BuildUpIndex()
+    plugin = BuildUpIndex(cycletime=DEFAULT_CYCLE_TIME)
     plugin.load_input_cubes(cubes)
     bui = plugin._calculate()
 
@@ -108,7 +109,7 @@ def test__calculate_spatially_varying() -> None:
 
     cubes = input_cubes(dmc_val=dmc_data, dc_val=dc_data, shape=dmc_data.shape)
 
-    plugin = BuildUpIndex()
+    plugin = BuildUpIndex(cycletime=DEFAULT_CYCLE_TIME)
     plugin.load_input_cubes(cubes)
     bui = plugin._calculate()
 
@@ -159,7 +160,7 @@ def test_process(
             Expected BUI output value.
     """
     cubes = input_cubes(dmc_val=dmc_val, dc_val=dc_val)
-    result = BuildUpIndex().process(cubes)
+    result = BuildUpIndex(cycletime=DEFAULT_CYCLE_TIME).process(cubes)
 
     assert isinstance(result, Cube)
     assert result.shape == (5, 5)
@@ -179,7 +180,7 @@ def test_process_spatially_varying() -> None:
 
     cubes = input_cubes(dmc_val=dmc_data, dc_val=dc_data, shape=dmc_data.shape)
 
-    result = BuildUpIndex().process(cubes)
+    result = BuildUpIndex(cycletime=DEFAULT_CYCLE_TIME).process(cubes)
 
     # Verify shape, type, and all values are non-negative
     assert result.data.shape == (3, 3)

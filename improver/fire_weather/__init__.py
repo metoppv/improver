@@ -2,25 +2,32 @@
 #
 # This file is part of 'IMPROVER' and is released under the BSD 3-Clause license.
 # See LICENSE in the root of the repository for full licensing details.
-"""Fire Weather Index System components."""
+"""Canadian Forest Fire Weather Index System components."""
 
 import warnings
 from abc import abstractmethod
 from copy import deepcopy
-from typing import cast
+from typing import Union, cast
 
-import iris.exceptions
 import numpy as np
 from iris.cube import Cube, CubeList
+from iris.exceptions import ConstraintMismatchError
 
 from improver import BasePlugin
+from improver.metadata.forecast_times import (
+    rebadge_forecasts_as_latest_cycle,
+)
+from improver.utilities.common_input_handle import as_cubelist
+from improver.utilities.copy_metadata import CopyMetadata
+from improver.utilities.load import load_baseline_cube
 
 
-class FireWeatherIndexBase(BasePlugin):
+class FireWeatherBase(BasePlugin):
     """
-    Abstract base class for Fire Weather Index System calculations.
+    Abstract base class for the Canadian Forest Fire Weather Index (CFFWI) System
+    calculations.
 
-    This class provides common functionality for all fire weather index
+    This class provides common functionality for all fire weather
     components, including:
 
     - Standardised cube loading and validation
@@ -28,17 +35,21 @@ class FireWeatherIndexBase(BasePlugin):
     - Output cube creation
     - Process orchestration
 
-    The Canadian Forest Fire Weather Index System requires specific units
+    The CFFWI system requires specific units
     for all calculations. These are fixed and cannot be overridden:
 
     - Temperature: degrees Celsius (Celsius)
     - Precipitation: millimeters (mm)
-    - Relative humidity: dimensionless fraction (1)
+    - Relative humidity: percentage (%)
     - Wind speed: kilometers per hour (km/h)
     - All fire weather indices: dimensionless (1)
 
     Subclasses must define class attributes:
 
+    - METADATA_SOURCE_CUBE: The name of the input cube from which the
+        metadata will be sourced for the output_cube. For downstream
+        datasets that take iterative datasets as input this should
+        be the iterative dataset.
     - INPUT_CUBE_NAMES: List of standard names for required input cubes
     - OUTPUT_CUBE_NAME: Standard name for the output cube
     - REQUIRES_MONTH: Boolean indicating if month parameter is required
@@ -49,20 +60,20 @@ class FireWeatherIndexBase(BasePlugin):
     """
 
     # Fixed unit conversions for all cube types used in fire weather calculations
-    # These units are required by the Canadian FWI System and cannot be changed
+    # These units are required by the CFFWI system and cannot be changed
     _REQUIRED_UNITS: dict[str, str] = {
         "temperature": "Celsius",
         "precipitation": "mm",
-        "relative_humidity": "1",
+        "relative_humidity": "percent",
         "wind_speed": "km/h",
         # Fire weather indices are dimensionless
-        "fine_fuel_moisture_content": "1",
+        "fine_fuel_moisture_code": "1",
         "duff_moisture_code": "1",
         "drought_code": "1",
         "initial_spread_index": "1",
         "build_up_index": "1",
-        "canadian_forest_fire_weather_index": "1",
-        "fire_severity_index": "1",
+        "fire_weather_index": "1",
+        "daily_severity_rating": "1",
         # Disambiguated input indices (used by FFMC, DMC, DC, and ISI calculations)
         "input_ffmc": "1",
         "input_dmc": "1",
@@ -70,6 +81,7 @@ class FireWeatherIndexBase(BasePlugin):
     }
 
     # Class attributes to be overridden by subclasses
+    METADATA_SOURCE_CUBE: str = ""
     INPUT_CUBE_NAMES: list[str] = []
     OUTPUT_CUBE_NAME: str = ""
     REQUIRES_MONTH: bool = False
@@ -91,11 +103,23 @@ class FireWeatherIndexBase(BasePlugin):
         "input_dc": (0.0, None),  # DC is non-negative
         "initial_spread_index": (0.0, 100.0),  # ISI valid range
         "build_up_index": (0.0, 500.0),  # BUI valid range
-        "canadian_forest_fire_weather_index": (0.0, 100.0),  # FWI valid range
+        "fire_weather_index": (0.0, 100.0),  # FWI valid range
     }
 
+    def __init__(self, cycletime: str):
+        """
+        Args:
+            cycletime:
+                The cycletime in a YYYYMMDDTHHMMZ format e.g. 20171122T0100Z.
+                Used to set the required forecast reference time.
+        """
+        self.cycletime = cycletime
+
     def load_input_cubes(
-        self, cubes: tuple[Cube, ...] | CubeList, month: int | None = None
+        self,
+        cubes: tuple[Cube, ...] | CubeList,
+        month: int | None = None,
+        input_cube_names: list[str] = None,
     ):
         """Loads the required input cubes for the calculation. These are stored
         internally as Cube objects.
@@ -106,15 +130,21 @@ class FireWeatherIndexBase(BasePlugin):
             month:
                 Month of the year (1-12), required only if REQUIRES_MONTH is True.
                 Defaults to None.
+            input_cube_names:
+                A list of input_cube_names if different from self.INPUT_CUBE_NAMES
+                Defaults to None.
 
         Raises:
             ValueError:
                 If the number of cubes does not match the expected number, if
                 month is required but not provided, or if month is out of range.
         """
-        if len(cubes) != len(self.INPUT_CUBE_NAMES):
+        if input_cube_names is None:
+            input_cube_names = self.INPUT_CUBE_NAMES
+
+        if len(cubes) != len(input_cube_names):
             raise ValueError(
-                f"Expected {len(self.INPUT_CUBE_NAMES)} cubes, found {len(cubes)}"
+                f"Expected {len(input_cube_names)} cubes, found {len(cubes)}"
             )
 
         if self.REQUIRES_MONTH:
@@ -128,11 +158,11 @@ class FireWeatherIndexBase(BasePlugin):
 
         # Load cubes by extracting them using their standard names
         loaded_cubes = tuple(
-            cast(Cube, CubeList(cubes).extract_cube(n)) for n in self.INPUT_CUBE_NAMES
+            cast(Cube, CubeList(cubes).extract_cube(n)) for n in input_cube_names
         )
 
         # Assign cubes to instance attributes and convert units in a single loop
-        for loaded_cube, cube_name in zip(loaded_cubes, self.INPUT_CUBE_NAMES):
+        for loaded_cube, cube_name in zip(loaded_cubes, input_cube_names):
             attr_name = self._get_attribute_name(cube_name)
             cube = deepcopy(loaded_cube)  # Avoid modifying input cubes in-place
             setattr(self, attr_name, cube)
@@ -157,7 +187,7 @@ class FireWeatherIndexBase(BasePlugin):
         Examples:
             "air_temperature" -> "temperature"
             "lwe_thickness_of_precipitation_amount" -> "precipitation"
-            "fine_fuel_moisture_content" -> "input_ffmc" (if INPUT_ATTRIBUTE_MAPPINGS is set)
+            "fine_fuel_moisture_code" -> "input_ffmc" (if INPUT_ATTRIBUTE_MAPPINGS is set)
         """
         # Check class-specific mappings first (for disambiguation)
         if standard_name in self.INPUT_ATTRIBUTE_MAPPINGS:
@@ -229,8 +259,12 @@ class FireWeatherIndexBase(BasePlugin):
         """Creates an output cube with specified data and metadata.
 
         For classes that use precipitation data (FFMC, DMC, DC), automatically
-        updates the time coordinates from the precipitation cube to reflect the
-        24-hour accumulation period.
+        updates the 'time' coordinate from the precipitation cube to reflect
+        the 24-hour accumulation period.
+
+        The 'forecast_reference_time' is derived from the cycletime provided when
+        the class instance is constructed. The 'forecast_period' is then recalculated
+        so that it is consistent with 'time' and 'forecast_reference_time'.
 
         Args:
             data:
@@ -254,26 +288,19 @@ class FireWeatherIndexBase(BasePlugin):
 
         # If this class uses precipitation, update time coordinates from precipitation cube
         if hasattr(self, "precipitation"):
-            # Update forecast_reference_time from precipitation cube
-            frt_coord = self.precipitation.coord("forecast_reference_time").copy()
-            try:
-                output_cube.replace_coord(frt_coord)
-            except iris.exceptions.CoordinateNotFoundError:
-                output_cube.add_aux_coord(frt_coord)
+            copy = CopyMetadata(aux_coord=["time"])
+            output_cube = copy.process(output_cube, self.precipitation)
+            output_cube.coord("time").bounds = None
 
-            # Update time coordinate from precipitation cube (without bounds)
-            time_coord = self.precipitation.coord("time").copy()
-            time_coord.bounds = None
-            try:
-                output_cube.replace_coord(time_coord)
-            except iris.exceptions.CoordinateNotFoundError:
-                output_cube.add_aux_coord(time_coord)
+        output_cube = rebadge_forecasts_as_latest_cycle(
+            [output_cube], cycletime=self.cycletime
+        )[0]
 
-        return output_cube
+        return self._set_metadata(output_cube)
 
     @abstractmethod
     def _calculate(self) -> np.ndarray:
-        """Perform the fire weather index calculation.
+        """Perform the fire weather calculation.
 
         This method must be implemented by subclasses to perform
         the specific calculation logic for that component.
@@ -284,10 +311,8 @@ class FireWeatherIndexBase(BasePlugin):
         """
         raise NotImplementedError("Subclasses must implement the _calculate method.")
 
-    def process(
-        self, cubes: tuple[Cube, ...] | CubeList, month: int | None = None
-    ) -> Cube:
-        """Calculate the fire weather index component.
+    def process(self, *cubes: Union[Cube, CubeList], month: int | None = None) -> Cube:
+        """Calculate the fire weather component.
 
         Args:
             cubes:
@@ -303,6 +328,7 @@ class FireWeatherIndexBase(BasePlugin):
             UserWarning:
                 If output values fall outside typical expected ranges
         """
+        cubes = as_cubelist(*cubes)
         self.load_input_cubes(cubes, month)
         output_data = self._calculate()
         output_cube = self._make_output_cube(output_data)
@@ -385,3 +411,215 @@ class FireWeatherIndexBase(BasePlugin):
                     UserWarning,
                     stacklevel=3,
                 )
+
+    def _set_metadata(self, output_cube: Cube) -> None:
+        """
+        Add metadata to the output_cube, sourced from either the
+        INPUT_ATTRIBUTE_MAPPING of the METADATA_SOURCE_CUBE, the
+        METADATA_SOURCE_CUBE attribute itself, or a standard name
+        stripped of common prefixes and suffixes.
+
+        Args:
+            output_cube:
+                The output cube
+
+        Raise:
+            NotImplementedError: If METADATA_SOURCE_CUBE is not defined
+              or the named cube does not contain the necessary metadata
+
+        Note:
+            Metadata is required on all fire weather datasets to monitor the
+            build up period of the iterative datasets (Fine Fuel Moisture Code,
+            Duff Moisture Code and Drought Code).
+
+            These values are also added to datasets which are not iterative but which
+            take iterative datasets as inputs, because the context of when the build up
+            period was begun and whether the data is ready is important for stakeholders.
+            These downstream datasets include the Initial Spread Index, the Build Up Index,
+            the Fire Weather Index and the Daily Severity Rating.
+
+        """
+        if not self.METADATA_SOURCE_CUBE:
+            raise NotImplementedError(
+                "A METADATA_SOURCE_CUBE is required for fire weather metadata handling."
+            )
+
+        attr_name = self._get_attribute_name(self.METADATA_SOURCE_CUBE)
+        try:
+            start_date_cube = getattr(self, attr_name)
+            start_date = start_date_cube.attributes["iteration_start_date"]
+            iteration_count = start_date_cube.attributes["iteration_count"]
+            analysis_ready = str(start_date_cube.attributes["analysis_ready"])
+        except (AttributeError, KeyError):
+            raise NotImplementedError(
+                "METADATA_SOURCE_CUBE must match an available input cube with all the "
+                "required attributes: `iteration_start_date`, `iteration_count` and `analysis_ready`."
+            )
+
+        output_cube.attributes["iteration_start_date"] = start_date
+        output_cube.attributes["iteration_count"] = iteration_count
+        output_cube.attributes["analysis_ready"] = analysis_ready
+        return output_cube
+
+
+class IterativeFireWeatherBase(FireWeatherBase):
+    """
+    Iterative abstract base class for Iterative Fire Weather calculations.
+
+    Extends common functionality provided by FireWeatherBase to provide
+    iterative functionality for Fire Weather values that take the previous
+    days outputs as an input to the current days calculation.
+
+    Subclasses must define class attributes:
+
+    - INPUT_CUBE_NAMES: List of standard names for required input cubes
+    - OUTPUT_CUBE_NAME: Standard name for the output cube
+    - REQUIRES_MONTH: Boolean indicating if month parameter is required
+    - STARTING_VALUE: Integer providing starting value for iterative
+        calculations in the absense of input data for the preceding day.
+    - LAG_TIME: Integer representing the number of days needed after
+        starting calculations from the STARTING_VALUE, before outputs
+        should be considered scientifically valid.
+    - METADATA_SOURCE_CUBE: The name of the input cube from which the
+        metadata will be sourced for the output_cube. For iterative
+        fire weather classes this must match the OUTPUT_CUBE_NAME.
+
+    Subclasses must implement:
+
+    - _calculate(): Method that performs the actual calculation
+
+    """
+
+    STARTING_VALUE: int
+    LAG_TIME: int
+    REFERENCE_CUBE_NAME = "air_temperature"
+
+    def process(
+        self,
+        *cubes: Union[Cube, CubeList],
+        month: int | None = None,
+        initialise: bool = False,
+    ) -> Cube:
+        """
+        Args:
+            cubes:
+                One or more input cubes as specified by INPUT_CUBE_NAMES. When initialise is True cubes should
+                exclude the OUTPUT_CUBE_NAME, which should otherwise be given as the iterative input.
+            month:
+                Month parameter (1-12), required only if REQUIRES_MONTH is True
+            initialise:
+                True when starting the iterative process else False
+
+        Returns:
+            The calculated output cube.
+
+        Warns:
+            UserWarning:
+                If output values fall outside typical expected ranges
+
+        Raises:
+            ValueError: If an output cube is given with initialise=True
+
+        """
+        cubes = as_cubelist(*cubes)
+        try:
+            output_cube = cast(
+                Cube, CubeList(cubes).extract_cube(self.OUTPUT_CUBE_NAME)
+            )
+        except (IndexError, ConstraintMismatchError):
+            output_cube = None
+
+        if initialise:
+            if output_cube is not None:
+                raise ValueError(
+                    f"Unexpected output cube '{self.OUTPUT_CUBE_NAME}' supplied when attempting initialisation"
+                )
+            input_only_cube_names = [
+                c for c in self.INPUT_CUBE_NAMES if c not in self.OUTPUT_CUBE_NAME
+            ]
+            self.load_input_cubes(cubes, month, input_only_cube_names)
+            output_cube = self._initialise_baseline_cube(cubes)
+            cubes = as_cubelist(*cubes, output_cube)
+
+        output_cube = super().process(cubes, month=month)
+        return self._record_lag_time_state(output_cube)
+
+    def _initialise_baseline_cube(self, cubes: tuple[Cube, ...] | CubeList) -> Cube:
+        """Create a baseline cube from the reference cube and set iteration_start_date.
+
+        Args:
+            cubes:
+                Input cubes as specified by INPUT_CUBE_NAMES except OUTPUT_CUBE_NAME
+
+        Raises:
+            ValueError: If the REFERENCE_CUBE is not present in cubes
+            ValueError: If the REFERENCE_CUBE has a iteration_start_date attribute
+
+        """
+        try:
+            reference_cube = cast(
+                Cube, CubeList(cubes).extract_cube(self.REFERENCE_CUBE_NAME)
+            )
+        except (IndexError, ConstraintMismatchError) as exc:
+            raise ValueError(
+                f"Reference cube '{self.REFERENCE_CUBE_NAME}' not found during initialisation process"
+            ) from exc
+
+        cube = load_baseline_cube(
+            reference_cube,
+            self.STARTING_VALUE,
+            self.OUTPUT_CUBE_NAME,
+            self._REQUIRED_UNITS[self.OUTPUT_CUBE_NAME],
+        )
+        if "iteration_start_date" in cube.attributes:
+            raise ValueError("Unexpected metadata on reference_cube")
+
+        time_coord = self.precipitation.coord("time").copy()
+        cube.attributes["iteration_start_date"] = str(
+            time_coord.units.num2pydate(time_coord.points)[0]
+        )
+        cube.attributes["iteration_count"] = 0
+        cube.attributes["analysis_ready"] = "False"
+
+        return cube
+
+    def _record_lag_time_state(self, cube: Cube) -> None:
+        """Check metadata attributes and warn if LAG_TIME has not been exceeded.
+
+        Args:
+            cube:
+                The output cube with metadata values to compare to LAG_TIME
+
+        Raises:
+            ValueError: If cube has missing metadata attributes
+
+        Warns:
+            UserWarning:
+                If runtime is less than LAG_TIME
+
+        """
+        metadata_in_cube_attributes = [
+            "iteration_start_date" in cube.attributes,
+            "iteration_count" in cube.attributes,
+            "analysis_ready" in cube.attributes,
+        ]
+        if not all(metadata_in_cube_attributes):
+            raise ValueError(
+                f"{cube.name()} has missing metadata attributes. To start "
+                f"initialise process set `initialise=True`."
+            )
+
+        iteration_count = cube.attributes["iteration_count"]
+        if iteration_count < self.LAG_TIME:
+            cube.attributes["analysis_ready"] = "False"
+            warnings.warn(
+                f"{cube.name()} is {iteration_count} iterations in "
+                f"to its spin-up period of {self.LAG_TIME}.",
+                UserWarning,
+                stacklevel=3,
+            )
+        else:
+            cube.attributes["analysis_ready"] = "True"
+
+        cube.attributes["iteration_count"] = iteration_count + 1
+        return cube

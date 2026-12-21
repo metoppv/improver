@@ -72,7 +72,9 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 parquet_diagnostic_names and experiments lists.
             forecast_periods: Range of forecast periods to be calibrated in hours in
                 the form: "start:end:interval" e.g. "6:18:6" or a single forecast period
-                e.g. "6".
+                e.g. "6". Multiple ranges can be specified using semicolon separation,
+                e.g. "1:133:1;135:199:3" for hourly T+1 to T+132 and
+                3-hourly T+135 to T+198.
             cycletime: The time at which the forecast is valid in the form:
                 YYYYMMDDTHHMMZ.
             training_length: The number of days of training data to use.
@@ -114,26 +116,62 @@ class LoadForTrainQRF(PostProcessingPlugin):
         in seconds.
 
         Returns:
-            List of forecast periods in seconds.
+            List of forecast periods in seconds, deduplicated and sorted.
         Raises:
-            ValueError: If the forecast_periods argument is not a single integer or
-                a range in the form 'start:end:interval'.
+            ValueError: If the forecast_periods argument is not a single integer,
+                a range in the form 'start:end:interval', or semicolon-separated
+                ranges.
         """
-        if ":" in self.forecast_periods:
-            forecast_periods = list(range(*map(int, self.forecast_periods.split(":"))))
-            forecast_periods = [fp * 3600 for fp in forecast_periods]
-        else:
-            try:
-                forecast_periods = [int(self.forecast_periods) * 3600]
-            except ValueError:
-                msg = (
-                    "The forecast_periods argument must be a single integer after "
-                    "extraction from the string input, or a range in the form "
-                    "'start:end:interval'. The forecast period provided was: "
-                    f"{self.forecast_periods}."
-                )
-                raise ValueError(msg)
-        return forecast_periods
+        all_periods = []
+
+        # Support semicolon-separated ranges
+        tokens = self.forecast_periods.split(";")
+
+        for token in tokens:
+            token = token.strip()
+            if ":" in token:
+                parts = list(map(int, token.split(":")))
+                if len(parts) != 3:
+                    msg = (
+                        "Each forecast_periods range must be in the form "
+                        "'start:end:interval' with exactly 3 parts. "
+                        f"Invalid range provided: {token}"
+                    )
+                    raise ValueError(msg)
+                all_periods.extend(range(*parts))
+            else:
+                try:
+                    all_periods.append(int(token))
+                except ValueError:
+                    msg = (
+                        "The forecast_periods argument must be a single integer, "
+                        "a range in the form 'start:end:interval', "
+                        "or semicolon-separated ranges e.g. '1:133:1;135:199:3'. "
+                        f"The forecast period provided was: {self.forecast_periods}."
+                    )
+                    raise ValueError(msg)
+
+        # Deduplicate and sort, then convert to seconds
+        forecast_periods = sorted(set(all_periods))
+        return [fp * 3600 for fp in forecast_periods]
+
+    def _strip_unique_site_id_whitespace(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Strip whitespace from string-valued unique site ID columns. This is
+        to ensure that additional whitespace doesn't prevent sites from matching
+        between different forecast inputs and between the forecast and truth data
+        (e.g. "03003" vs "03003   ").
+
+        Args:
+            df: DataFrame containing the forecast or truth data.
+
+        Returns:
+            DataFrame with whitespace stripped from string-valued unique site ID
+            columns.
+        """
+        for key in self.unique_site_id_keys:
+            if key in df.columns and pd.api.types.is_string_dtype(df[key]):
+                df[key] = df[key].str.strip()
+        return df
 
     def _read_parquet_files(
         self,
@@ -174,18 +212,27 @@ class LoadForTrainQRF(PostProcessingPlugin):
             )
         cycletimes = list(set(cycletimes))
 
-        example_file_path = next(Path(forecast_table_path).glob("**/*.parquet"))
-        if pq.read_schema(example_file_path).get_all_field_indices("percentile"):
-            altered_schema = CalibrationSchemas().FORECAST_SCHEMA
-        elif pq.read_schema(example_file_path).get_all_field_indices("realization"):
-            altered_schema = CalibrationSchemas().FORECAST_SCHEMA.remove(
-                CalibrationSchemas().FORECAST_SCHEMA.get_field_index("percentile")
-            )
-            altered_schema = altered_schema.append(pa.field("realization", pa.int64()))
-        else:
+        parquet_files = sorted(Path(forecast_table_path).glob("**/*.parquet"))
+        altered_schema = None
+        for parquet_file in parquet_files:
+            schema = pq.read_schema(parquet_file)
+            if schema.get_all_field_indices("percentile"):
+                altered_schema = CalibrationSchemas().FORECAST_SCHEMA
+                break
+            if schema.get_all_field_indices("realization"):
+                altered_schema = CalibrationSchemas().FORECAST_SCHEMA.remove(
+                    CalibrationSchemas().FORECAST_SCHEMA.get_field_index("percentile")
+                )
+                altered_schema = altered_schema.append(
+                    pa.field("realization", pa.int64())
+                )
+                break
+
+        if altered_schema is None:
             msg = (
-                "The forecast parquet file is expected to contain either a "
-                "'percentile' or 'realization' field. Neither was found."
+                "The forecast parquet files are expected to contain either a "
+                "'percentile' or 'realization' field. Neither was found in any "
+                f"candidate file under: {forecast_table_path}."
             )
             raise ValueError(msg)
 
@@ -208,27 +255,26 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 engine="pyarrow",
             )
 
-            if forecast_df is None:
-                # If processing the first diagnostic, use it to create the base
-                # DataFrame.
-                if additional_df.empty:
-                    return None, None
-                additional_df.rename(columns={"forecast": cf_name}, inplace=True)
-                forecast_df = additional_df
-                continue
-
-            # Convert additional features from rows to columns.
-            representation = (
-                "percentile" if "percentile" in additional_df.columns else "realization"
-            )
-
             if additional_df.empty:
+                if forecast_df is None:
+                    return None, None
                 msg = (
                     "The requested parquet diagnostic name is not present in the "
                     f"forecast parquet file: {parquet_diagnostic_name}."
                 )
                 raise ValueError(msg)
 
+            # Single shared strip call for every forecast dataframe loaded.
+            additional_df = self._strip_unique_site_id_whitespace(additional_df)
+
+            if forecast_df is None:
+                additional_df.rename(columns={"forecast": cf_name}, inplace=True)
+                forecast_df = additional_df
+                continue
+
+            representation = (
+                "percentile" if "percentile" in additional_df.columns else "realization"
+            )
             merge_on = [
                 *self.unique_site_id_keys,
                 "forecast_reference_time",
@@ -247,22 +293,11 @@ class LoadForTrainQRF(PostProcessingPlugin):
                 merge_on,
             )
 
-        seconds_to_ns = 1e9
         forecast_df = forecast_df[
             forecast_df["forecast_period"].isin(
-                np.array(forecast_periods) * seconds_to_ns
+                pd.to_timedelta(np.array(forecast_periods), unit="s")
             )
         ].reset_index(drop=True)
-
-        # Convert df columns from ns to pandas timestamp object.
-        for column in ["time", "forecast_reference_time", "blend_time"]:
-            forecast_df[column] = pd.to_datetime(
-                forecast_df[column], unit="ns", utc=True
-            )
-            forecast_df[column] = forecast_df[column].astype("datetime64[ns, UTC]")
-        for column in ["forecast_period", "period"]:
-            forecast_df[column] = pd.to_timedelta(forecast_df[column], unit="ns")
-            forecast_df[column] = forecast_df[column].astype("timedelta64[ns]")
 
         # Load truths from parquet file filtering by diagnostic.
         filters = [[("diagnostic", "==", self.parquet_diagnostic_names[0])]]
@@ -273,8 +308,7 @@ class LoadForTrainQRF(PostProcessingPlugin):
             engine="pyarrow",
         )
 
-        truth_df["time"] = pd.to_datetime(truth_df["time"], unit="ns", utc=True)
-        truth_df["time"] = truth_df["time"].astype("datetime64[ns, UTC]")
+        truth_df = self._strip_unique_site_id_whitespace(truth_df)
 
         if truth_df.empty:
             msg = (
@@ -321,6 +355,8 @@ class LoadForTrainQRF(PostProcessingPlugin):
 
         """
         if not self.quantile_forest_installed:
+            msg = "The quantile-forest package is not installed. Skipping training of Quantile Regression Random Forests."
+            warnings.warn(msg)
             return None, None, None
         cube_inputs, parquets, _ = split_netcdf_parquet_pickle(file_paths)
 

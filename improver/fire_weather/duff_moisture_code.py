@@ -3,16 +3,20 @@
 # This file is part of 'IMPROVER' and is released under the BSD 3-Clause license.
 # See LICENSE in the root of the repository for full licensing details.
 
+import os
+
 import numpy as np
 from iris.cube import Cube
 
-from improver.fire_weather import FireWeatherIndexBase
+from improver.fire_weather import IterativeFireWeatherBase
+
+DMC_START_VALUE = os.environ.get("DMC_START_VALUE", 6)
+DMC_LAG_TIME = os.environ.get("DMC_LAG_TIME", 15)
 
 
-class DuffMoistureCode(FireWeatherIndexBase):
+class DuffMoistureCode(IterativeFireWeatherBase):
     """
-    Plugin to calculate the Duff Moisture Code (DMC) following
-    the Canadian Forest Fire Weather Index System.
+    Plugin to calculate the Duff Moisture Code (DMC).
 
     The DMC is a numerical rating of the average moisture content of loosely
     compacted organic layers of moderate depth. It indicates fuel consumption
@@ -33,11 +37,15 @@ class DuffMoistureCode(FireWeatherIndexBase):
         - Month: integer (1-12) for day length factor lookup
     """
 
+    STARTING_VALUE = DMC_START_VALUE
+    LAG_TIME = DMC_LAG_TIME
+
+    METADATA_SOURCE_CUBE = "duff_moisture_code"
     INPUT_CUBE_NAMES = [
         "air_temperature",
         "lwe_thickness_of_precipitation_amount",
         "relative_humidity",
-        "duff_moisture_code",
+        METADATA_SOURCE_CUBE,
     ]
     OUTPUT_CUBE_NAME = "duff_moisture_code"
     # Valid output ranges for warning checks (output_name: (min, max))

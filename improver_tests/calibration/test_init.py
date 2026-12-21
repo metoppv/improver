@@ -683,7 +683,7 @@ def create_netcdf_file(tmp_path):
     output_dir = tmp_path / "netcdf_files"
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = str(output_dir / "forecast.nc")
-    save_netcdf(cubelist=cube, filename=output_path, compression_level=0)
+    save_netcdf(cubelist=cube, filename=output_path, complevel=0)
 
     return cube, output_path
 
@@ -712,7 +712,7 @@ def create_multi_site_forecast_parquet_file(tmp_path, include_forecast_period=Tr
 
     parquet_type = "truth"
     if include_forecast_period:
-        data_dict["forecast_period"] = [6 * 3.6e12] * 5
+        data_dict["forecast_period"] = [int(6 * 3600)] * 5
         parquet_type = "forecast"
 
     data_df = pd.DataFrame(data_dict)
