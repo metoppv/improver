@@ -30,7 +30,7 @@ jobs:
       with:
         environment-file: envs/${{ matrix.env }}.yml
         init-shell: bash
-        cache-environment: true
+        cache-environment-key: ${{ matrix.env }}_${{ hashFiles(format('envs/{0}.yml', matrix.env)) }}
 
     - name: Environment info
       run: |
@@ -57,7 +57,7 @@ jobs:
       with:
         environment-file: envs/latest.yml
         init-shell: bash
-        cache-environment: true
+        cache-environment-key: latest_${{ hashFiles('envs/latest.yml') }}
 
     - name: Environment info
       run: |
