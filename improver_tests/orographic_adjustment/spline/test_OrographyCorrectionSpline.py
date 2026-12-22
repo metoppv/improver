@@ -67,7 +67,101 @@ def new_orography():
     return new_orography
 
 
-def test_pygam(snow_depth, orography, new_orography):
+@pytest.fixture()
+def expected_data_unweighted():
+    """Sets up an array of expected snow depths in Liquid-water-equivalent metres."""
+    expected_data_unweighted = np.array(
+        [
+            (
+                [
+                    0.2012,
+                    0.6200,
+                    0.2816,
+                    0.3480,
+                    0.5138,
+                    0.3313,
+                    0.0887,
+                ]
+            ),
+            ([0.0324, 0.6200, 0.5368, 0.6200, 0.6017, 0.3420, 0.2991]),
+            (
+                [
+                    0.0057,
+                    0.0779,
+                    0.3842,
+                    0.6200,
+                    0.3873,
+                    0.4075,
+                    0.2353,
+                ]
+            ),
+            (
+                [
+                    0.0026,
+                    0.0320,
+                    0.0878,
+                    0.2132,
+                    0.6200,
+                    0.2045,
+                    0.1794,
+                ]
+            ),
+            (
+                [
+                    0.0,
+                    0.0014,
+                    0.0247,
+                    0.0197,
+                    0.2385,
+                    0.0851,
+                    0.3567,
+                ]
+            ),
+            ([0.0, 0.0, 0.0, 0.0, 0.0156, 0.0203, 0.1475]),
+            (
+                [
+                    5.2139e-05,
+                    0.0000,
+                    0.0000,
+                    0.0005,
+                    0.0035,
+                    0.0050,
+                    0.0499,
+                ]
+            ),
+        ],
+        dtype=np.float32,
+    )
+    return expected_data_unweighted
+
+
+@pytest.fixture()
+def expected_data_weighted():
+    """Sets up an array of expected snow depths in Liquid-water-equivalent metres."""
+    expected_data_weighted = np.array(
+        [
+            [0.2175, 0.6200, 0.2822, 0.3447, 0.5127, 0.3206, 0.0770],
+            [0.0359, 0.6200, 0.5379, 0.6200, 0.6020, 0.3345, 0.2841],
+            [0.0095, 0.0787, 0.3881, 0.6200, 0.3867, 0.4056, 0.2194],
+            [0.0050, 0.0328, 0.0869, 0.2137, 0.6200, 0.1953, 0.1640],
+            [0.0000, 0.0021, 0.0250, 0.0197, 0.2364, 0.0770, 0.3545],
+            [0.0000, 0.0000, 0.0000, 0.0004, 0.0151, 0.0186, 0.1328],
+            [0.0001, 0.0004, 0.0004, 0.0033, 0.0033, 0.0045, 0.0403],
+        ],
+        dtype=np.float32,
+    )
+    return expected_data_weighted
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+def test_pygam(
+    snow_depth,
+    orography,
+    new_orography,
+    weighted,
+    expected_data_weighted,
+    expected_data_unweighted,
+):
     """Test that the plugin can be run and produces expected results."""
     snow_depth_cube = set_up_variable_cube(
         snow_depth, name="snow_depth", units="m", spatial_grid="equalarea"
@@ -78,17 +172,8 @@ def test_pygam(snow_depth, orography, new_orography):
     new_orography_cube = set_up_variable_cube(
         new_orography, name="orography", units="m", spatial_grid="equalarea"
     )
-    # There are examples of reaching the upper and lower local limits.
-    expected_data = [
-        [0.2175, 0.6200, 0.2822, 0.3447, 0.5127, 0.3206, 0.0770],
-        [0.0359, 0.6200, 0.5379, 0.6200, 0.6020, 0.3345, 0.2841],
-        [0.0095, 0.0787, 0.3881, 0.6200, 0.3867, 0.4056, 0.2194],
-        [0.0050, 0.0328, 0.0869, 0.2137, 0.6200, 0.1953, 0.1640],
-        [0.0000, 0.0021, 0.0250, 0.0197, 0.2364, 0.0770, 0.3545],
-        [0.0000, 0.0000, 0.0000, 0.0000, 0.0151, 0.0186, 0.1328],
-        [0.0001, 0.0000, 0.0000, 0.0004, 0.0033, 0.0045, 0.0403],
-    ]
-    lapse_rate_plugin = OrographyCorrectionSpline()
+    expected_data = expected_data_weighted if weighted else expected_data_unweighted
+    lapse_rate_plugin = OrographyCorrectionSpline(weighted=weighted)
     lapse_rate_plugin.orography_windows = lapse_rate_plugin._create_windows(
         orography_cube.data
     )

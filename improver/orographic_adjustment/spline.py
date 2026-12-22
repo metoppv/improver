@@ -31,7 +31,7 @@ class OrographyCorrectionSpline(BasePlugin):
     def __init__(
         self,
         nbhood_radius: int = 7,
-        weighted: bool = False,
+        weighted: bool = True,
     ):
         """
         Initialise the plugin.
@@ -43,7 +43,7 @@ class OrographyCorrectionSpline(BasePlugin):
                 The default value of 7 is from the referenced paper.
             weighted:
                 If True, the points in the neighbourhood will be weighted by a circular kernel.
-                If False, all points will be weighted equally. The default value is False.
+                If False, all points will be weighted equally. The default value is True.
         """
         self.nbhood_radius = nbhood_radius
         self.weighted = weighted
