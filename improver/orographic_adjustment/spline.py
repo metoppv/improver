@@ -2,11 +2,12 @@
 #
 # This file is part of 'IMPROVER' and is released under the BSD 3-Clause license.
 # See LICENSE in the root of the repository for full licensing details.
-"""Module containing generic lapse rate calculation plugins."""
+"""Module containing orographic spline fitting calculation plugins."""
 
 import functools
 import warnings
 
+import cf_units
 import numpy as np
 from iris.analysis import Nearest
 from iris.cube import Cube, CubeList
@@ -19,20 +20,24 @@ from improver.utilities import neighbourhood_tools
 
 
 class OrographyCorrectionSpline(BasePlugin):
-    """Class containing methods to calculate the modelled lapse rate from a specified neighbourhood
-    using a spline and to calculate the expected value of the variable on a new orography."""
+    """
+    Plugin to calculate data on a new orography using a spline fit.
 
-    _local_functions = None
-    orography_windows = None
+    PyGAM is used to fit a spline function to the diagnostic data from a specified neighbourhood
+    relative to the source orography. The spline functions are used to calculate the expected value
+    of the diagnostic at each point in the new orography.
+
+    Where a spline cannot be fitted, such as where the orography has no variation, the plugin will
+    return the value of the diagnostic at the nearest source grid point.
+    """
+
     diagnostic_windows = None
+    orography_windows = None
     weighted = False
-    _pygam_function = None
+    _local_functions = None
+    _pygam_object = None
 
-    def __init__(
-        self,
-        nbhood_radius: int = 7,
-        weighted: bool = True,
-    ):
+    def __init__(self, nbhood_radius: int = 7, weighted: bool = True):
         """
         Initialise the plugin.
 
@@ -63,7 +68,7 @@ class OrographyCorrectionSpline(BasePlugin):
         self.central_idx = 2 * self.nbhood_radius**2 + 2 * self.nbhood_radius
 
         self._pygam_terms = s(0, n_splines=20, lam=0.6)
-        self._pygam_function = LinearGAM
+        self._pygam_object = LinearGAM
 
         if self.weighted:
             self.weights = circular_kernel(self.nbhood_radius, True).flatten()
@@ -126,7 +131,8 @@ class OrographyCorrectionSpline(BasePlugin):
         The resulting array of functions is stored as an attribute of the class.
         """
 
-        def _fit_function(diag_window, orog_window):
+        def _fit_function(diag_window: ndarray, orog_window: ndarray) -> callable:
+            """Fits a spline to the diagnostic data in the neighbourhood of the point."""
             if np.allclose(diag_window, 0.0, atol=1e-5):
                 return self._constant_function(0.0)
             if np.allclose(orog_window, 0.0, atol=1e-5):
@@ -137,11 +143,11 @@ class OrographyCorrectionSpline(BasePlugin):
             if len(sort_idx) < 5:
                 return lambda x: diag_window[self.central_idx]
             weights_kwarg = (
-                {"weights" if self._pygam_function else "w": self.weights[sort_idx]}
+                {"weights" if self._pygam_object else "w": self.weights[sort_idx]}
                 if self.weighted
                 else {}
             )
-            fitter = self._pygam_function(self._pygam_terms)
+            fitter = self._pygam_object(self._pygam_terms)
             try:
                 fitter.fit(
                     orog_window[sort_idx],
@@ -169,14 +175,14 @@ class OrographyCorrectionSpline(BasePlugin):
         if source_orography.shape == new_orography.shape:
             return array
         else:
-            source_indices_x = np.arange(source_orography.coord(axis="x").points.size)
+            source_indices_x = np.arange(source_orography.coord(axis="X").points.size)
             source_indices_x_array = np.tile(
-                source_indices_x, (source_orography.coord(axis="y").points.size, 1)
+                source_indices_x, (source_orography.coord(axis="Y").points.size, 1)
             )
-            source_indices_y = np.arange(source_orography.coord(axis="y").points.size)
+            source_indices_y = np.arange(source_orography.coord(axis="Y").points.size)
             source_indices_y_array = np.tile(
                 source_indices_y[:, np.newaxis],
-                (1, source_orography.coord(axis="x").points.size),
+                (1, source_orography.coord(axis="X").points.size),
             )
             x_cube = source_orography.copy(data=source_indices_x_array)
             x_cube = x_cube.regrid(new_orography, Nearest())
@@ -185,7 +191,7 @@ class OrographyCorrectionSpline(BasePlugin):
             return array[y_cube.data, x_cube.data]
 
     def _apply_new_orography_to_functions(self, new_orography: ndarray) -> ndarray:
-        """Applies the local lapse rate functions to a new orography to calculate the expected value of the variable.
+        """Applies the new orography to the spline functions to calculate the expected value of the variable.
 
         Args:
             new_orography:
@@ -212,7 +218,10 @@ class OrographyCorrectionSpline(BasePlugin):
         return np.clip(adjusted_data, min_in_area, max_in_area)
 
     def process(self, diagnostic: Cube, orography: Cube, new_orography: Cube) -> Cube:
-        """Main processing method for the plugin. Takes in the diagnostic and orography datasets, calculates the local lapse rate functions, and applies them to a new orography.
+        """Main processing method for the plugin.
+
+        Takes in the diagnostic and orography datasets, calculates the spline functions,
+        and applies them to a new orography.
 
         Args:
             diagnostic:
@@ -226,9 +235,11 @@ class OrographyCorrectionSpline(BasePlugin):
             Cube of the diagnostic data adjusted to the new orography, with the same metadata as the input diagnostic cube.
         """
         orography.convert_units(new_orography.units)
-        # Add random noise to orography to avoid duplicate points which cause issues for the spline fit. The noise is small enough to not impact the results but ensures that all points are unique.
+        # Add random noise to orography to avoid duplicate points which cause issues for the spline fit.
+        # The noise is small enough to not impact the results but ensures that all points are unique.
+        scale = cf_units.Unit("m").convert(1e-6, new_orography.units)
         orography.data = orography.data + np.random.normal(
-            0, 1e-6, size=orography.data.shape
+            0, scale, size=orography.data.shape
         )
 
         # Compute once - orography doesn't change between slices
