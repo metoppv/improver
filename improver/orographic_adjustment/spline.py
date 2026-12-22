@@ -18,9 +18,9 @@ from improver.nbhood.nbhood import circular_kernel
 from improver.utilities import neighbourhood_tools
 
 
-class OrogLapseRate(BasePlugin):
+class OrographyCorrectionSpline(BasePlugin):
     """Class containing methods to calculate the modelled lapse rate from a specified neighbourhood
-    and to apply the lapse rate to a new orography to calculate the expected value of the variable."""
+    using a spline and to calculate the expected value of the variable on a new orography."""
 
     _local_functions = None
     orography_windows = None
@@ -41,6 +41,9 @@ class OrogLapseRate(BasePlugin):
                 Radius of neighbourhood around each point. The neighbourhood
                 will be a square array with side length 2*nbhood_radius + 1.
                 The default value of 7 is from the referenced paper.
+            weighted:
+                If True, the points in the neighbourhood will be weighted by a circular kernel.
+                If False, all points will be weighted equally. The default value is False.
         """
         self.nbhood_radius = nbhood_radius
         self.weighted = weighted

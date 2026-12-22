@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from iris.cube import Cube
 
-from improver.orographic_adjustment.lapse_rate import OrogLapseRate
+from improver.orographic_adjustment.spline import OrographyCorrectionSpline
 from improver.synthetic_data.set_up_test_cubes import set_up_variable_cube
 
 
@@ -88,7 +88,7 @@ def test_pygam(snow_depth, orography, new_orography):
         [0.0000, 0.0000, 0.0000, 0.0000, 0.0151, 0.0186, 0.1328],
         [0.0001, 0.0000, 0.0000, 0.0004, 0.0033, 0.0045, 0.0403],
     ]
-    lapse_rate_plugin = OrogLapseRate()
+    lapse_rate_plugin = OrographyCorrectionSpline()
     lapse_rate_plugin.orography_windows = lapse_rate_plugin._create_windows(
         orography_cube.data
     )
@@ -109,7 +109,7 @@ def test__adjust_duplicate_orography_points(orography):
     then proving that there are no duplicated finite values."""
     orography[0, 0] = orography[0, 1]
     orography[1, 0] = orography[2, 0]
-    lapse_rate_plugin = OrogLapseRate()
+    lapse_rate_plugin = OrographyCorrectionSpline()
     lapse_rate_plugin.orography_windows = lapse_rate_plugin._create_windows(orography)
     lapse_rate_plugin._adjust_duplicate_orography_points()
     for window in [x for y in lapse_rate_plugin.orography_windows for x in y]:
