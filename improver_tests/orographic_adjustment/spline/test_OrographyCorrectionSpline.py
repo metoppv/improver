@@ -103,6 +103,7 @@ def expected_data_weighted():
     return expected_data_weighted
 
 
+@pytest.mark.parametrize("source_grid_projection", ["equalarea", "latlon"])
 @pytest.mark.parametrize("weighted", [True, False])
 def test_pygam(
     snow_depth,
@@ -111,13 +112,14 @@ def test_pygam(
     weighted,
     expected_data_weighted,
     expected_data_unweighted,
+    source_grid_projection,
 ):
     """Test that the plugin can be run and produces expected results."""
     snow_depth_cube = set_up_variable_cube(
-        snow_depth, name="snow_depth", units="m", spatial_grid="equalarea"
+        snow_depth, name="snow_depth", units="m", spatial_grid=source_grid_projection
     )
     orography_cube = set_up_variable_cube(
-        orography, name="orography", units="m", spatial_grid="equalarea"
+        orography, name="orography", units="m", spatial_grid=source_grid_projection
     )
     new_orography_cube = set_up_variable_cube(
         new_orography, name="orography", units="m", spatial_grid="equalarea"
