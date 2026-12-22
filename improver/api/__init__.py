@@ -102,6 +102,7 @@ PROCESSING_MODULES = {
     "OccurrenceBetweenThresholds": "improver.between_thresholds",
     "OccurrenceWithinVicinity": "improver.utilities.spatial",
     "OpticalFlow": "improver.nowcasting.optical_flow",
+    "OrographyCorrectionSpline": "improver.orographic_adjustment.spline",
     "MetaOrographicEnhancement": "improver.orographic_enhancement",
     "OrographicSmoothingCoefficients": "improver.generate_ancillaries.generate_orographic_smoothing_coefficients",
     "OrographicWindCorrection": "improver.wind_calculations.wind_orographic_correction",
