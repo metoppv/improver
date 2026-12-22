@@ -8,7 +8,6 @@ import cf_units
 import numpy as np
 import pytest
 from iris.cube import Cube
-from pygam import LinearGAM, s
 
 from improver.orographic_adjustment.lapse_rate import OrogLapseRate
 from improver.synthetic_data.set_up_test_cubes import set_up_variable_cube
@@ -68,7 +67,7 @@ def new_orography():
     return new_orography
 
 
-def test_basic(snow_depth, orography, new_orography):
+def test_pygam(snow_depth, orography, new_orography):
     """Test that the plugin can be run and produces expected results."""
     snow_depth_cube = set_up_variable_cube(
         snow_depth, name="snow_depth", units="m", spatial_grid="equalarea"
@@ -81,13 +80,13 @@ def test_basic(snow_depth, orography, new_orography):
     )
     # There are examples of reaching the upper and lower local limits.
     expected_data = [
-        [0.1739, 0.6200, 0.2570, 0.3518, 0.5113, 0.3536, 0.1300],
-        [0.0296, 0.6200, 0.5401, 0.6200, 0.6014, 0.3490, 0.3024],
-        [0.0050, 0.0796, 0.3785, 0.6200, 0.3874, 0.4112, 0.2422],
-        [0.0018, 0.0323, 0.0863, 0.2128, 0.6200, 0.2196, 0.1867],
-        [0.0000, 0.0000, 0.0244, 0.0194, 0.2284, 0.0932, 0.3372],
-        [0.0000, 0.0000, 0.0000, 0.0000, 0.0164, 0.0229, 0.1340],
-        [0.0001, 0.0000, 0.0000, 0.0004, 0.0032, 0.0053, 0.0529],
+        [0.2175, 0.6200, 0.2822, 0.3447, 0.5127, 0.3206, 0.0770],
+        [0.0359, 0.6200, 0.5379, 0.6200, 0.6020, 0.3345, 0.2841],
+        [0.0095, 0.0787, 0.3881, 0.6200, 0.3867, 0.4056, 0.2194],
+        [0.0050, 0.0328, 0.0869, 0.2137, 0.6200, 0.1953, 0.1640],
+        [0.0000, 0.0021, 0.0250, 0.0197, 0.2364, 0.0770, 0.3545],
+        [0.0000, 0.0000, 0.0000, 0.0000, 0.0151, 0.0186, 0.1328],
+        [0.0001, 0.0000, 0.0000, 0.0004, 0.0033, 0.0045, 0.0403],
     ]
     lapse_rate_plugin = OrogLapseRate()
     lapse_rate_plugin.orography_windows = lapse_rate_plugin._create_windows(
@@ -101,49 +100,7 @@ def test_basic(snow_depth, orography, new_orography):
     )
     assert isinstance(result, Cube)
     assert result.units == cf_units.Unit("m")
-    assert np.allclose(result.data, expected_data, equal_nan=True, atol=1e-4)
-
-
-def test_pygam(snow_depth, orography, new_orography):
-    """Test that the plugin can be run and produces expected results."""
-    snow_depth_cube = set_up_variable_cube(
-        snow_depth, name="snow_depth", units="m", spatial_grid="equalarea"
-    )
-    orography_cube = set_up_variable_cube(
-        orography, name="orography", units="m", spatial_grid="equalarea"
-    )
-    new_orography_cube = set_up_variable_cube(
-        new_orography, name="orography", units="m", spatial_grid="equalarea"
-    )
-    # There are examples of reaching the upper and lower local limits.
-    # I don't like these answers - they are very different to the previous test.
-    expected_data = [
-        [0.1587, 0.1550, 0.1562, 0.1557, 0.1550, 0.1561, 0.1490],
-        [0.1529, 0.1550, 0.1550, 0.1550, 0.1550, 0.1559, 0.1562],
-        [0.1123, 0.1490, 0.1551, 0.1550, 0.1550, 0.1550, 0.1585],
-        [0.0775, 0.1608, 0.1495, 0.1592, 0.1550, 0.1617, 0.1647],
-        [0.0000, 0.0490, 0.1873, 0.1800, 0.1570, 0.1490, 0.1555],
-        [0.0000, 0.0000, 0.0000, 0.0058, 0.1496, 0.1742, 0.1623],
-        [0.0000, 0.0000, 0.0000, 0.0247, 0.0617, 0.0733, 0.1492],
-    ]
-    lapse_rate_plugin = OrogLapseRate(
-        lapse_rate_function=LinearGAM(
-            s(0, n_splines=20, lam=0.6, constraints="monotonic_inc")
-        ),
-        lam=None,
-    )
-    lapse_rate_plugin.orography_windows = lapse_rate_plugin._create_windows(
-        orography_cube.data
-    )
-    lapse_rate_plugin.diagnostic_windows = lapse_rate_plugin._create_windows(
-        snow_depth_cube.data
-    )
-    result = lapse_rate_plugin.process(
-        snow_depth_cube, orography_cube, new_orography_cube
-    )
-    assert isinstance(result, Cube)
-    assert result.units == cf_units.Unit("m")
-    assert np.allclose(result.data, expected_data, equal_nan=True, atol=1e-4)
+    np.testing.assert_allclose(result.data, expected_data, equal_nan=True, atol=1e-4)
 
 
 def test__adjust_duplicate_orography_points(orography):

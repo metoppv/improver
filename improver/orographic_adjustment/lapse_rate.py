@@ -11,7 +11,7 @@ import numpy as np
 from iris.analysis import Nearest
 from iris.cube import Cube, CubeList
 from numpy import ndarray
-from scipy.interpolate import make_smoothing_spline
+from pygam import LinearGAM, s
 
 from improver import BasePlugin
 from improver.nbhood.nbhood import circular_kernel
@@ -30,11 +30,8 @@ class OrogLapseRate(BasePlugin):
 
     def __init__(
         self,
-        nbhood_radius: int = 3,
-        lapse_rate_function: callable = make_smoothing_spline,
-        lam: float = 100000.0,
+        nbhood_radius: int = 7,
         weighted: bool = False,
-        **lapse_rate_function_kwargs,
     ):
         """
         Initialise the plugin.
@@ -62,18 +59,8 @@ class OrogLapseRate(BasePlugin):
         self.ind_central_point = self.nbhood_size // 2
         self.central_idx = 2 * self.nbhood_radius**2 + 2 * self.nbhood_radius
 
-        self._calc_function = lapse_rate_function
-        if not callable(self._calc_function):
-            if callable(getattr(self._calc_function, "fit")):
-                # We probably have a pygam method
-                self._pygam_function = self._calc_function
-                self._calc_function = self._calc_function.fit
-            else:
-                msg = "The provided lapse rate function is not callable."
-                raise ValueError(msg)
-        self._calc_function_kwargs = lapse_rate_function_kwargs
-        if lam is not None:
-            self._calc_function_kwargs["lam"] = lam
+        self._pygam_terms = s(0, n_splines=20, lam=0.6)
+        self._pygam_function = LinearGAM
 
         if self.weighted:
             self.weights = circular_kernel(self.nbhood_radius, True).flatten()
@@ -151,19 +138,19 @@ class OrogLapseRate(BasePlugin):
                 if self.weighted
                 else {}
             )
+            fitter = self._pygam_function(self._pygam_terms)
             try:
-                result = self._calc_function(
+                fitter.fit(
                     orog_window[sort_idx],
                     diag_window[sort_idx],
-                    **self._calc_function_kwargs | weights_kwarg,
+                    **weights_kwarg,
                 )
             except Exception as e:
                 warnings.warn(f"{e}")
                 # Central point of the flattened window array is n + n(2n+1) where n is the neighbourhood radius.
                 result = self._constant_function(diag_window[self.central_idx])
             else:
-                if self._pygam_function:
-                    result = self._pygam_function.predict
+                result = fitter.predict
             return result
 
         vectorized_fit = np.vectorize(_fit_function, signature="(n),(n)->()")
@@ -204,10 +191,7 @@ class OrogLapseRate(BasePlugin):
         Returns:
             2D array of the same shape as new_orography, containing the expected value of the variable at each point.
         """
-        if self._pygam_function:
-            vectorized_apply = np.vectorize(lambda func, orog: func(orog)[0])
-        else:
-            vectorized_apply = np.vectorize(lambda func, orog: func(orog))
+        vectorized_apply = np.vectorize(lambda func, orog: func(orog)[0])
         return vectorized_apply(self._local_functions, new_orography)
 
     def _clip_to_local_range(self, adjusted_data: ndarray) -> ndarray:
@@ -251,10 +235,10 @@ class OrogLapseRate(BasePlugin):
             self._local_functions, orography, new_orography
         )
 
-        xy_coords = [orography.coord(axis="y"), orography.coord(axis="x")]
+        yx_coords = [orography.coord(axis="Y"), orography.coord(axis="X")]
         adjusted_slices = CubeList()
 
-        for diagnostic_slice in diagnostic.slices(xy_coords):
+        for diagnostic_slice in diagnostic.slices(yx_coords):
             self.diagnostic_windows = self._create_windows(
                 diagnostic_slice.data
             )  # Fix: was diagnostic.data
