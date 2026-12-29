@@ -1168,15 +1168,17 @@ def test_select_source_indices_does_not_use_opposite_grid_edge():
 
 
 def test_select_source_indices_ignores_masked_candidates():
-    """Ignore masked model heights when choosing a source."""
+    """Ignore masked model heights, even when they are the closest match."""
     model = np.ma.masked_array(
-        [[0.0, 100.0], [100.0, 0.0]], mask=[[False, True], [False, False]]
+        [[0.0, 50.0], [100.0, 0.0]], mask=[[False, False], [True, False]]
     )
-    unsmoothed = np.array([[100.0, 100.0], [100.0, 100.0]])
+    unsmoothed = np.full((2, 2), 100.0)
     y, x = wind_orographic_correction.OrographicWindCorrection._select_source_indices(
         unsmoothed, model
     )
-    assert (y[0, 0], x[0, 0]) == (1, 0)
+    # The masked south point is an exact match but must be skipped,
+    # so the east point (50) beats the centre (0).
+    assert (y[0, 0], x[0, 0]) == (0, 1)
 
 
 def test_select_source_indices_retains_native_point_without_valid_candidates():
