@@ -181,6 +181,28 @@ def test_process_threshold_abovebelow(threshold_cube):
     assert expval_above == expval_below
 
 
+@pytest.mark.parametrize("above", [True, False])
+@pytest.mark.parametrize("masked_thresholds", [slice(None), 0, 2, -1])
+@pytest.mark.parametrize("hidden_value", [0.0, 1e20])
+def test_process_threshold_masked(
+    threshold_cube, above, masked_thresholds, hidden_value
+):
+    """Check that a point is masked in the output if any of its thresholds is
+    masked, and that the other points are not affected."""
+    cube = to_threshold_inequality(threshold_cube, above=above)
+    expected = ExpectedValue().process(cube.copy()).data
+    mask = np.zeros(cube.shape, dtype=bool)
+    mask[masked_thresholds, 0, 1] = True
+    cube.data = np.ma.masked_array(
+        np.where(mask, np.float32(hidden_value), cube.data), mask=mask
+    )
+    result = ExpectedValue().process(cube).data
+    expected_mask = mask.any(axis=0)
+    np.testing.assert_array_equal(np.ma.getmaskarray(result), expected_mask)
+    assert_allclose(result[~expected_mask], expected[~expected_mask])
+    assert result.dtype == np.float32
+
+
 def test_process_threshold_non_monotonic(threshold_cube):
     """Check that non-monotonic threshold data raises an exception."""
     thresholds = np.linspace(280, 284, 5)

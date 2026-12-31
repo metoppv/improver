@@ -95,6 +95,7 @@ below:
  - Bruce Wright (Met Office, UK)
  - Ying Zhao (Bureau of Meteorology, Australia)
  - Robert Platt (Met Office, UK)
+ - Tomoyoshi Hirata
 <!-- end-shortlog -->
  - Martina Friedrich (Met Office, UK, pre-GitHub)
 

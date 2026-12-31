@@ -61,11 +61,20 @@ class ExpectedValue(PostProcessingPlugin):
                 thresholds[-1] + max(eps, abs(thresholds[-1] * eps)),
             ]
         )
+        # a point with any masked threshold has no complete distribution, so use a
+        # valid placeholder for it here and mask it in the output
+        mask = np.ma.getmaskarray(cube.data).any(
+            axis=threshold_coord_idx, keepdims=True
+        )
         # expand the data to match the newly added thresholds
         extra_data_shape = list(cube.shape)
         extra_data_shape[threshold_coord_idx] = 1
         data_expanded = np.concatenate(
-            [np.zeros(extra_data_shape), cube.data, np.ones(extra_data_shape)],
+            [
+                np.zeros(extra_data_shape),
+                np.where(mask, 0.0, np.ma.getdata(cube.data)),
+                np.ones(extra_data_shape),
+            ],
             axis=threshold_coord_idx,
             dtype=np.float32,
         )
@@ -92,6 +101,10 @@ class ExpectedValue(PostProcessingPlugin):
         # sum of weighted_pdf is equivalent to midpoint rule integration over the CDF
         ev_data = np.sum(weighted_pdf, axis=threshold_coord_idx, dtype=np.float32)
         del weighted_pdf
+        if np.ma.isMaskedArray(cube.data):
+            ev_data = np.ma.masked_array(
+                ev_data, mask=mask.squeeze(axis=threshold_coord_idx)
+            )
         # set up output cube based on input, with the threshold dimension removed
         ev_cube = next(cube.slices_over([threshold_coord])).copy()
         ev_cube.remove_coord(threshold_coord)
